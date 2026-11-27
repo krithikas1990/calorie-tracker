@@ -1,5 +1,5 @@
 import { allowRequest } from "../lib/rateLimit.js";
-import { setCors, callClaudeForMeal, knownFoodsText, ITEMS_JSON_SHAPE } from "../lib/claude.js";
+import { setCors, callClaudeForMeal, knownFoodsText, prefsText, ITEMS_JSON_SHAPE } from "../lib/claude.js";
 
 // Turns a typed or spoken description of a meal ("2 idlis with sambar and a
 // cup of filter coffee") into the same items list a photo analysis returns.
@@ -20,15 +20,16 @@ export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   if (!allowRequest(req, res, "describe", 60)) return;
 
-  const { text, knownFoods } = req.body || {};
+  const { text, knownFoods, checks } = req.body || {};
   if (!text || typeof text !== "string" || !text.trim()) {
     return res.status(400).json({ error: "No description provided" });
   }
 
   try {
     const result = await callClaudeForMeal({
+      checks,
       system: SYSTEM_PROMPT,
-      content: `Meal description: ${text.trim().slice(0, 600)}${knownFoodsText(knownFoods)}`,
+      content: `Meal description: ${text.trim().slice(0, 600)}${knownFoodsText(knownFoods)}${prefsText(checks)}`,
     });
     return res.status(200).json(result);
   } catch (err) {

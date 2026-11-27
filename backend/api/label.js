@@ -11,6 +11,7 @@ Find:
 - the net weight of the whole pack in grams (treat ml as grams)
 - the serving size in grams if stated
 - energy (kcal), protein, carbohydrate, fat and dietary fibre PER 100 g
+- any allergens the pack declares ("Contains: peanuts, milk" or "May contain traces of tree nuts"), as plain words
 
 If the label only gives values per serving, convert them to per 100 g using the serving size. If energy is only in kJ, divide by 4.184. If fibre is not listed, use 0. Copy numbers exactly as printed; do not estimate from the food's look.
 
@@ -38,6 +39,7 @@ const LABEL_TOOL = {
         },
         required: ["calories", "protein_g", "carbs_g", "fat_g", "fiber_g"],
       },
+      allergens: { type: "array", items: { type: "string" }, description: "Allergens the pack declares, e.g. peanuts, milk, wheat, soy, tree nuts, sesame" },
       note: { type: "string" },
     },
     required: ["found", "name", "per_100g", "note"],
@@ -85,6 +87,7 @@ export default async function handler(req, res) {
         pack_grams: toNumber(input.pack_grams) || null,
         serving_grams: toNumber(input.serving_grams) || null,
         per100g,
+        allergens: (Array.isArray(input.allergens) ? input.allergens : []).filter((a) => typeof a === "string").map((a) => a.trim().slice(0, 30)).slice(0, 12),
         source: "the label",
       },
     });

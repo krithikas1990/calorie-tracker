@@ -75,6 +75,7 @@ export function normalizeItems(rawItems) {
       fat_g: it.fat_g || 0,
       fiber_g: it.fiber_g || 0,
       needs_confirm: it.confident === false,
+      flags: Array.isArray(it.flags) ? it.flags : [],
     };
   });
 }

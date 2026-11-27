@@ -36,7 +36,7 @@ export const saveHouseholdSize = (n) => storageSet("household-size", JSON.string
 // ---- packaged food ----
 
 // A raw item (the shape the backend returns) for `grams` of a pack.
-export function packItem(product, grams) {
+export function packItem(product, grams, flags = []) {
   const f = grams / 100;
   const n = product.per100g;
   return {
@@ -48,6 +48,7 @@ export function packItem(product, grams) {
     fat_g: n.fat_g * f,
     fiber_g: n.fiber_g * f,
     confident: true,
+    flags,
   };
 }
 
@@ -80,6 +81,7 @@ export function dishItem(dish, katoris) {
     fat_g: p.fat_g * katoris,
     fiber_g: p.fiber_g * katoris,
     confident: dish.confident !== false,
+    flags: dish.flags || [],
   };
 }
 

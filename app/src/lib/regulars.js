@@ -119,5 +119,7 @@ export function cloneItems(items) {
     perGram: { ...it.perGram },
     original_grams: it.estimated_grams,
     needs_confirm: false,
+    flags: [],
+    flagsOk: false,
   }));
 }

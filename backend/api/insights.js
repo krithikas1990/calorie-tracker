@@ -17,6 +17,8 @@ You will be given:
 
 Answer using ONLY the data provided — do not invent numbers or assume days/meals that aren't in the data. If the data doesn't cover what they're asking (e.g. they ask about a day with no log), say so honestly in the headline rather than guessing.
 
+If you are given their food preferences, every suggestion must fit them: never suggest something that breaks their diet (or today's veg-only day), contains one of their allergies, or is a food they don't eat; go easy on foods that don't suit them; and if they keep a fast, suggest fasting-friendly foods for it. Say which preference you followed in the tip's wording only when it helps.
+
 Be warm and encouraging, but honest — if their data shows a real gap (e.g. consistently low protein or fiber), say so plainly and suggest a concrete, practical adjustment using everyday foods. You are not a doctor — for anything medical, suggest they consult one.
 
 Reply by calling the coach_reply tool. Keep it short and scannable:
@@ -101,7 +103,7 @@ export default async function handler(req, res) {
 Last 14 days summary: ${JSON.stringify(context.last14Days)}
 
 Today's meals: ${JSON.stringify(context.todayMeals)}
-
+${context.prefs ? `\nFood preferences: ${JSON.stringify(context.prefs).slice(0, 2000)}\n` : ""}
 Question: ${question}`;
 
   try {

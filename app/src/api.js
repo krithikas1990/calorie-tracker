@@ -18,7 +18,8 @@ async function failure(response, what) {
 // `description` (optional) is what the person typed or said about the meal.
 // `alreadyCounted` (optional): [{ name, grams }] logged from a pack label or
 // the family pot, so the photo only adds what else is on the plate.
-export async function analyzeMealImage(photos, knownFoods = [], description = "", alreadyCounted = []) {
+// `checks` (optional): food preferences to flag items against (lib/prefs.js).
+export async function analyzeMealImage(photos, knownFoods = [], description = "", alreadyCounted = [], checks = null) {
   const list = Array.isArray(photos) ? photos : [photos];
   const response = await fetch(`${BACKEND_URL}/api/analyze`, {
     method: "POST",
@@ -28,6 +29,7 @@ export async function analyzeMealImage(photos, knownFoods = [], description = ""
       knownFoods,
       description: description || undefined,
       alreadyCounted: alreadyCounted.length ? alreadyCounted : undefined,
+      checks: checks || undefined,
     }),
   });
   if (!response.ok) throw await failure(response, "Couldn't read the photo");
@@ -37,11 +39,11 @@ export async function analyzeMealImage(photos, knownFoods = [], description = ""
 }
 
 // Typed or spoken description of a meal -> the same items list as a photo.
-export async function describeMeal(text, knownFoods = []) {
+export async function describeMeal(text, knownFoods = [], checks = null) {
   const response = await fetch(`${BACKEND_URL}/api/describe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, knownFoods }),
+    body: JSON.stringify({ text, knownFoods, checks: checks || undefined }),
   });
   if (!response.ok) throw await failure(response, "Couldn't read that meal");
   const parsed = await response.json();
@@ -96,6 +98,6 @@ export function readLabel(photos, code) {
 }
 
 // What was cooked for the family -> { dishes: [{ name, total_katoris, grams_per_katori, per_katori }], note }.
-export function estimateCooked({ photos = [], text = "", knownFoods = [] }) {
-  return postJson("/api/cooked", { images: photos.map((data) => ({ data, mediaType: "image/jpeg" })), text, knownFoods }, "Couldn't estimate what was cooked");
+export function estimateCooked({ photos = [], text = "", knownFoods = [], checks = null }) {
+  return postJson("/api/cooked", { images: photos.map((data) => ({ data, mediaType: "image/jpeg" })), text, knownFoods, checks: checks || undefined }, "Couldn't estimate what was cooked");
 }

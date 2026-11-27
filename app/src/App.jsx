@@ -1,10 +1,11 @@
 import React, { useState, useRef, useMemo, useEffect } from "react";
-import { Settings, TrendingUp, CalendarDays, Undo2 } from "lucide-react";
+import { Settings, TrendingUp, CalendarDays, Undo2, UtensilsCrossed } from "lucide-react";
 import { storageGet, storageSet } from "./storage.js";
 import { MACRO_COLORS, INK, PAPER, BG, MUTED, DEFAULT_GOALS } from "./theme.js";
 import { uid, dateKey, fileToBase64, normalizeItems, recomputeItem, sumDay } from "./lib/meals.js";
 import { savePhoto, deletePhoto, deleteDays, readPhotoBase64, mealPhotoPaths } from "./lib/photos.js";
 import { loadPastMeals, buildRegulars, cloneItems } from "./lib/regulars.js";
+import { loadPrefs, savePrefs, checksFor, prefsForCoach, prefsSummary, packFlags, dietToday, DEFAULT_PREFS } from "./lib/prefs.js";
 import { loadKitchen, saveProducts, savePots, saveHouseholdSize, packItem, upsertProduct, dishItem } from "./lib/kitchen.js";
 import { analyzeMealImage, describeMeal, fetchNutrition } from "./api.js";
 import { capturePhoto, CameraSource } from "./lib/capture.js";
@@ -22,6 +23,7 @@ import { PhotoViewer } from "./components/PhotoViewer.jsx";
 import { BarcodeSheet } from "./components/BarcodeSheet.jsx";
 import { FamilySheet } from "./components/FamilySheet.jsx";
 import { LeftoversSheet } from "./components/LeftoversSheet.jsx";
+import { FoodPrefsSheet, PrefsNudge } from "./components/FoodPrefsSheet.jsx";
 
 const MAX_ANGLES = 3;
 
@@ -47,6 +49,9 @@ export default function App() {
   const [viewingPhotosOf, setViewingPhotosOf] = useState(null); // meal id
   const [sheet, setSheet] = useState(null); // "barcode" | "family" | "leftovers" | null
   const [kitchen, setKitchen] = useState({ products: [], pots: [], householdSize: 4 });
+  const [prefs, setPrefs] = useState(DEFAULT_PREFS);
+  const [showPrefs, setShowPrefs] = useState(false);
+  const [nudgeLater, setNudgeLater] = useState(false);
   const photoCache = useRef(new Map()); // meal id -> base64 photos sent so far
   const analysisRun = useRef(new Map()); // meal id -> latest request number
 
@@ -120,6 +125,7 @@ export default function App() {
     if (!loaded) return;
     loadPastMeals(historySummary, today).then(setPastMeals).catch(() => {});
     loadKitchen().then(setKitchen).catch(() => {});
+    loadPrefs().then(setPrefs).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, today]);
 
@@ -164,8 +170,8 @@ export default function App() {
     try {
       const counted = fixedRaw.map((it) => ({ name: it.name, grams: it.estimated_grams }));
       const result = photos.length > 0
-        ? await analyzeMealImage(photos, foodDictionary, description, counted)
-        : await describeMeal(description || "", foodDictionary);
+        ? await analyzeMealImage(photos, foodDictionary, description, counted, checksFor(prefs))
+        : await describeMeal(description || "", foodDictionary, checksFor(prefs));
       if (analysisRun.current.get(id) !== run) return; // a newer photo superseded this
       const items = [...fixedItems, ...normalizeItems(result.items)];
       if (items.length === 0) throw new Error(result.note || "Couldn't find any food. Try another photo or name the dishes.");
@@ -327,7 +333,7 @@ export default function App() {
   // Barcode: grams of a pack, optionally the rest kept as an open pack.
   const handleAddPack = ({ product, grams, keepOpen, plateFile }) => {
     updateKitchen({ products: upsertProduct(kitchen.products, product, keepOpen) });
-    const item = packItem(product, grams);
+    const item = packItem(product, grams, packFlags(product, prefs));
     addCountedMeal({ source: "packaged", fixedRaw: [item], plateFile, toastText: `Added ${grams} g ${product.name} · ${Math.round(item.calories)} kcal` });
   };
 
@@ -340,6 +346,7 @@ export default function App() {
       slot,
       per_katori: l.dish.per_katori,
       grams_per_katori: l.dish.grams_per_katori,
+      flags: l.dish.flags || [],
       remainingKatoris: l.katoris,
     }));
     updateKitchen({ householdSize: people, pots: [...pots, ...kitchen.pots] });
@@ -362,6 +369,29 @@ export default function App() {
   };
 
   const handleDiscardPot = (potId) => updateKitchen({ pots: kitchen.pots.filter((p) => p.id !== potId) });
+
+  // Answer to "May contain peanuts": no clears the warning; yes keeps a small
+  // tag on the item so it's visible later.
+  const handleFlagAnswer = (mealId, itemIdx, yes) => {
+    setMeals((prev) => prev.map((m) => {
+      if (m.id !== mealId) return m;
+      const items = m.items.map((it, i) => (i === itemIdx ? { ...it, flagsOk: true, flags: yes ? it.flags : [] } : it));
+      return { ...m, items };
+    }));
+  };
+
+  const handleSavePrefs = (next) => {
+    setPrefs(next);
+    setShowPrefs(false);
+    savePrefs(next).catch(() => {});
+    setToast({ text: "Food preferences saved" });
+  };
+
+  const handleDismissNudge = () => {
+    const next = { ...prefs, dismissed: true };
+    setPrefs(next);
+    savePrefs(next).catch(() => {});
+  };
 
   const handleAddRegular = (r) => {
     const id = uid();
@@ -488,7 +518,7 @@ export default function App() {
         if (m.id !== mealId) return m;
         const items = m.items.map((it, idx) =>
           idx === itemIdx
-            ? recomputeItem({ ...it, name: newName, ai_name: it.ai_name || it.name, perGram, needs_confirm: false }, it.estimated_grams)
+            ? recomputeItem({ ...it, name: newName, ai_name: it.ai_name || it.name, perGram, needs_confirm: false, flags: [], flagsOk: false }, it.estimated_grams)
             : it
         );
         return { ...m, items };
@@ -528,9 +558,14 @@ export default function App() {
       <div style={{ width: "100%", maxWidth: 420 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
           <div style={{ fontFamily: "'Fraunces', serif", fontWeight: 700, fontSize: 22, color: INK }}>Daily Value</div>
-          <button onClick={() => setShowGoals(true)} style={{ background: "none", border: `2px solid ${INK}`, width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }} aria-label="Edit goals">
-            <Settings size={16} color={INK} />
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button onClick={() => setShowPrefs(true)} style={{ background: "none", border: `2px solid ${INK}`, width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }} aria-label="Food preferences">
+              <UtensilsCrossed size={16} color={INK} />
+            </button>
+            <button onClick={() => setShowGoals(true)} style={{ background: "none", border: `2px solid ${INK}`, width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }} aria-label="Edit goals">
+              <Settings size={16} color={INK} />
+            </button>
+          </div>
         </div>
 
         <div style={{ display: "flex", marginBottom: 16, border: `2px solid ${INK}` }}>
@@ -556,6 +591,9 @@ export default function App() {
               </div>
             </div>
 
+            {!prefs.set && !prefs.dismissed && !nudgeLater && (
+              <PrefsNudge onSetUp={() => setShowPrefs(true)} onDismiss={handleDismissNudge} onLater={() => setNudgeLater(true)} />
+            )}
             <RegularsStrip regulars={regulars} onAdd={handleAddRegular} onShowAll={() => setShowAllRegulars(true)} />
 
             <div style={{ background: PAPER, border: `3px solid ${INK}`, padding: 16, marginBottom: 20 }}>
@@ -594,7 +632,7 @@ export default function App() {
             )}
 
             {meals.map((meal) => (
-              <MealCard key={meal.id} meal={meal} maxAngles={MAX_ANGLES} onAddAngle={handleAddAngle} onOpenPhotos={(m) => setViewingPhotosOf(m.id)} onRetry={handleRetry} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
+              <MealCard key={meal.id} meal={meal} maxAngles={MAX_ANGLES} onAddAngle={handleAddAngle} onOpenPhotos={(m) => setViewingPhotosOf(m.id)} onFlagAnswer={handleFlagAnswer} prefsInfo={{ allergies: prefs.allergies, vegDay: dietToday(prefs).vegDay }} onRetry={handleRetry} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
             ))}
 
             <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 10, color: "#A39E8F", marginTop: 20, textAlign: "center", lineHeight: 1.5 }}>
@@ -606,11 +644,11 @@ export default function App() {
         ) : tab === "calendar" ? (
           <CalendarView historySummary={historySummary} onDayChanged={handleDayChanged} />
         ) : (
-          <CoachView meals={meals} historySummary={historySummary} goals={goals} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
+          <CoachView meals={meals} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
         )}
       </div>
 
-      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && (
+      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && (
         <LogDock onSnap={() => takePhoto(CameraSource.Camera)} onLog={() => setShowLogSheet(true)} onSpeak={() => setDescribeMode("voice")} />
       )}
 
@@ -632,7 +670,7 @@ export default function App() {
       )}
 
       {sheet === "barcode" && <BarcodeSheet products={kitchen.products} onAdd={handleAddPack} onClose={() => setSheet(null)} />}
-      {sheet === "family" && <FamilySheet householdSize={kitchen.householdSize} knownFoods={foodDictionary} onSave={handleFamilySave} onClose={() => setSheet(null)} />}
+      {sheet === "family" && <FamilySheet householdSize={kitchen.householdSize} knownFoods={foodDictionary} checks={checksFor(prefs)} onSave={handleFamilySave} onClose={() => setSheet(null)} />}
       {sheet === "leftovers" && <LeftoversSheet pots={kitchen.pots} onLog={handleEatLeftovers} onDiscard={handleDiscardPot} onClose={() => setSheet(null)} />}
 
       {showAllRegulars && <RegularsListSheet regulars={regulars} onAdd={handleAddRegular} onClose={() => setShowAllRegulars(false)} />}
@@ -662,7 +700,9 @@ export default function App() {
         </div>
       )}
 
-      {showGoals && <GoalsModal goals={goals} onSave={handleSaveGoals} onClose={() => setShowGoals(false)} onResetToday={handleResetToday} foodDictionary={foodDictionary} onRemoveFood={handleRemoveFood} onDeleteAll={handleDeleteAllHistory} />}
+      {showPrefs && <FoodPrefsSheet prefs={prefs} onSave={handleSavePrefs} onClose={() => setShowPrefs(false)} />}
+
+      {showGoals && <GoalsModal prefsSummary={prefsSummary(prefs)} onOpenPrefs={() => { setShowGoals(false); setShowPrefs(true); }} goals={goals} onSave={handleSaveGoals} onClose={() => setShowGoals(false)} onResetToday={handleResetToday} foodDictionary={foodDictionary} onRemoveFood={handleRemoveFood} onDeleteAll={handleDeleteAllHistory} />}
     </div>
   );
 }

@@ -5,10 +5,19 @@ import { sumMeal } from "../lib/meals.js";
 import { Rule, MacroBar } from "./ui.jsx";
 import { MealPhoto } from "./MealPhoto.jsx";
 
-function EditableGramRow({ item, onChange, onReset, onRename, onConfirm }) {
+function EditableGramRow({ item, onChange, onReset, onRename, onConfirm, startRename, onRenameStarted }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(String(Math.round(item.estimated_grams)));
   const [editingName, setEditingName] = useState(false);
+
+  // "Not chicken, rename it" on the warning opens this item's name for editing.
+  useEffect(() => {
+    if (!startRename) return;
+    setNameDraft(item.name);
+    setEditingName(true);
+    onRenameStarted();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startRename]);
   const [nameDraft, setNameDraft] = useState(item.name);
   const [renameStatus, setRenameStatus] = useState(null);
 
@@ -60,7 +69,11 @@ function EditableGramRow({ item, onChange, onReset, onRename, onConfirm }) {
             style={{ flex: 1, display: "flex", alignItems: "center", gap: 4, background: "none", border: "none", padding: 0, cursor: "pointer", textAlign: "left", fontSize: 12, color: INK, fontFamily: "'Archivo', sans-serif" }}
             aria-label="Rename item"
           >
-            {item.name} <Pencil size={11} color={MUTED} />
+            {item.name}
+            {(item.flags || []).length > 0 && item.flagsOk && (
+              <span style={{ fontSize: 9, fontWeight: 800, letterSpacing: 0.5, color: PAPER, background: MACRO_COLORS.protein, padding: "1px 4px" }}>{item.flags.join(", ").toUpperCase()}</span>
+            )}
+            <Pencil size={11} color={MUTED} />
           </button>
         )}
         <span style={{ fontWeight: 700, marginLeft: 8 }}>
@@ -132,8 +145,9 @@ function loadingText(meal) {
   return "Reading the plate…";
 }
 
-export function MealCard({ meal, maxAngles = 3, onAddAngle, onOpenPhotos, onRetry, onDelete, onUpdateItemGrams, onResetItem, onRenameItem, onConfirmItem }) {
+export function MealCard({ meal, maxAngles = 3, prefsInfo, onAddAngle, onOpenPhotos, onFlagAnswer, onRetry, onDelete, onUpdateItemGrams, onResetItem, onRenameItem, onConfirmItem }) {
   const [open, setOpen] = useState(false);
+  const [renameIdx, setRenameIdx] = useState(null);
   const totals = useMemo(() => sumMeal(meal.items || []), [meal.items]);
   const isPhoto = meal.source === "photo" || (!meal.source && Boolean(meal.photoPath || meal.imageUrl));
   const isDescribed = meal.source === "text" || meal.source === "voice" || Boolean(meal.fixedRaw);
@@ -182,6 +196,11 @@ export function MealCard({ meal, maxAngles = 3, onAddAngle, onOpenPhotos, onRetr
               <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 12, color: "#4A4636", marginTop: 2 }}>
                 {(meal.items || []).map((i) => i.name).join(", ")}
               </div>
+              {onFlagAnswer && (meal.items || []).map((it, idx) => (
+                (it.flags || []).length > 0 && !it.flagsOk
+                  ? <FlagBanner key={`flag-${idx}`} item={it} prefsInfo={prefsInfo} onAnswer={(yes) => onFlagAnswer(meal.id, idx, yes)} onRename={() => { onFlagAnswer(meal.id, idx, false); setOpen(true); setRenameIdx(idx); }} />
+                  : null
+              ))}
               {(meal.items || []).some((i) => i.needs_confirm) && (
                 <div style={{ fontSize: 10, fontWeight: 700, color: MACRO_COLORS.carbs, marginTop: 2 }}>
                   {(meal.items || []).filter((i) => i.needs_confirm).length} item(s) to confirm
@@ -217,7 +236,7 @@ export function MealCard({ meal, maxAngles = 3, onAddAngle, onOpenPhotos, onRetr
               TAP A WEIGHT TO CORRECT THE ESTIMATE
             </div>
             {meal.items.map((it, idx) => (
-              <EditableGramRow key={idx} item={it} onChange={(g) => onUpdateItemGrams(meal.id, idx, g)} onReset={() => onResetItem(meal.id, idx)} onRename={(name) => onRenameItem(meal.id, idx, name)} onConfirm={() => onConfirmItem(meal.id, idx)} />
+              <EditableGramRow key={idx} item={it} onChange={(g) => onUpdateItemGrams(meal.id, idx, g)} onReset={() => onResetItem(meal.id, idx)} onRename={(name) => onRenameItem(meal.id, idx, name)} onConfirm={() => onConfirmItem(meal.id, idx)} startRename={renameIdx === idx} onRenameStarted={() => setRenameIdx(null)} />
             ))}
           </div>
 
@@ -238,5 +257,54 @@ function AngleButton({ onClick, angles, maxAngles }) {
     >
       <Plus size={13} /> {angles === 0 ? "PHOTO" : `ANGLE (${angles}/${maxAngles})`}
     </button>
+  );
+}
+
+// A plain question about the food, with answers that say exactly what's true:
+//   Does the groundnut chutney have peanuts?   [No peanuts] [Yes, has peanuts]
+//   Is this really chicken curry?               [Not chicken curry, rename it] [Yes, chicken curry]
+// Shown until answered.
+function FlagBanner({ item, prefsInfo = {}, onAnswer, onRename }) {
+  const allergies = (prefsInfo.allergies || []).map((a) => a.toLowerCase());
+  const dietFlag = item.flags.find((f) => /^Not /.test(f));
+  const foodFlags = item.flags.filter((f) => !/^Not /.test(f));
+  const name = item.name.toLowerCase();
+  const btn = (primary) => ({
+    flex: 1, minHeight: 44, padding: "0 8px", background: primary ? INK : PAPER, color: primary ? PAPER : INK,
+    border: `2px solid ${INK}`, fontSize: 12, fontWeight: 800, cursor: "pointer", fontFamily: "'Archivo', sans-serif",
+  });
+
+  let title, why, noLabel, yesLabel, onNo;
+  if (foodFlags.length) {
+    const what = foodFlags.join(" or ").toLowerCase();
+    const isAllergy = foodFlags.some((f) => allergies.includes(f.toLowerCase()));
+    title = `Does the ${name} have ${what}?`;
+    why = isAllergy ? `You're allergic to ${what}.` : `${foodFlags.join(" and ")} ${foodFlags.length > 1 ? "are" : "is"} on your don't-eat list.`;
+    noLabel = `No ${what}`;
+    yesLabel = `Yes, has ${what}`;
+    onNo = () => onAnswer(false);
+  } else {
+    const diet = dietFlag.slice(4); // "vegetarian"
+    title = `Is this really ${name}?`;
+    why = prefsInfo.vegDay ? "Today is your veg-only day." : `It isn't ${diet}, and you eat ${diet}.`;
+    noLabel = `Not ${name}, rename it`;
+    yesLabel = `Yes, ${name}`;
+    onNo = onRename;
+  }
+
+  return (
+    <div role="alert" style={{ marginTop: 8, border: `2px solid ${MACRO_COLORS.protein}`, background: PAPER, padding: 10, fontFamily: "'Archivo', sans-serif" }}>
+      <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+        <span aria-hidden="true" style={{ width: 22, height: 22, flexShrink: 0, background: MACRO_COLORS.protein, color: PAPER, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 14 }}>?</span>
+        <div>
+          <div style={{ fontSize: 14, fontWeight: 800, color: INK, lineHeight: 1.3 }}>{title}</div>
+          <div style={{ fontSize: 12, color: "#3D3A33", marginTop: 2 }}>{why}</div>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+        <button onClick={onNo} style={btn(true)}>{noLabel}</button>
+        <button onClick={() => onAnswer(true)} style={btn(false)}>{yesLabel}</button>
+      </div>
+    </div>
   );
 }

@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { X } from "lucide-react";
-import { MACRO_COLORS, INK, PAPER, MUTED } from "../theme.js";
+import { X, ChevronRight } from "lucide-react";
+import { MACRO_COLORS, INK, PAPER, MUTED, HIGHLIGHT } from "../theme.js";
 
-export function GoalsModal({ goals, onSave, onClose, onResetToday, foodDictionary = [], onRemoveFood, onDeleteAll }) {
+export function GoalsModal({ goals, onSave, onClose, onResetToday, foodDictionary = [], onRemoveFood, onDeleteAll, prefsSummary, onOpenPrefs }) {
   const [draft, setDraft] = useState(goals);
 
   const field = (key, label, unit) => (
@@ -29,6 +29,18 @@ export function GoalsModal({ goals, onSave, onClose, onResetToday, foodDictionar
             <X size={20} />
           </button>
         </div>
+        {onOpenPrefs && (
+          <button onClick={onOpenPrefs} style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, padding: 12, marginBottom: 16, background: HIGHLIGHT, border: `3px solid ${INK}`, textAlign: "left", cursor: "pointer", fontFamily: "'Archivo', sans-serif", color: INK }}>
+            <span style={{ flex: 1 }}>
+              <span style={{ display: "block", fontSize: 14, fontWeight: 800 }}>Food preferences</span>
+              <span style={{ display: "block", fontSize: 12, color: "#3D3A33", marginTop: 2, lineHeight: 1.4 }}>
+                {prefsSummary ? prefsSummary.line1 : "Diet, allergies, foods you don't eat"}
+                {prefsSummary && prefsSummary.line2 && <><br /><span style={{ color: MACRO_COLORS.protein, fontWeight: 700 }}>{prefsSummary.line2}</span></>}
+              </span>
+            </span>
+            <ChevronRight size={18} />
+          </button>
+        )}
         {field("calories", "Calories", "kcal")}
         {field("protein", "Protein", "g")}
         {field("carbs", "Carbs", "g")}

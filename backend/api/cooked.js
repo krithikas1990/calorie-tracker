@@ -1,5 +1,5 @@
 import { allowRequest } from "../lib/rateLimit.js";
-import { setCors, callClaudeTool, toNumber, knownFoodsText } from "../lib/claude.js";
+import { setCors, callClaudeTool, toNumber, knownFoodsText, prefsText, flagWords } from "../lib/claude.js";
 
 // "What was cooked": the whole pot of each dish made for the household,
 // from photos of the pots and/or a description ("rice from 2 cups raw,
@@ -46,6 +46,7 @@ const COOKED_TOOL = {
               required: ["calories", "protein_g", "carbs_g", "fat_g", "fiber_g"],
             },
             confident: { type: "boolean" },
+            flags: { type: "array", items: { type: "string" }, description: "Only if given a list to check: exact words from it that this dish may contain or break." },
           },
           required: ["name", "total_katoris", "grams_per_katori", "per_katori", "confident"],
         },
@@ -62,7 +63,8 @@ export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   if (!allowRequest(req, res, "cooked", 30)) return;
 
-  const { images, text, knownFoods } = req.body || {};
+  const { images, text, knownFoods, checks } = req.body || {};
+  const allowed = flagWords(checks);
   const photos = (Array.isArray(images) ? images : []).filter((p) => p && typeof p.data === "string").slice(0, 3);
   const description = typeof text === "string" ? text.trim().slice(0, 800) : "";
   if (photos.length === 0 && !description) return res.status(400).json({ error: "Add a photo of the pots or list the dishes" });
@@ -79,7 +81,7 @@ export default async function handler(req, res) {
       maxTokens: 1200,
       content: [
         ...photos.map((p) => ({ type: "image", source: { type: "base64", media_type: p.mediaType || "image/jpeg", data: p.data } })),
-        { type: "text", text: ask + knownFoodsText(knownFoods) },
+        { type: "text", text: ask + knownFoodsText(knownFoods) + prefsText(checks) },
       ],
     });
     const dishes = (Array.isArray(input.dishes) ? input.dishes : [])
@@ -99,6 +101,9 @@ export default async function handler(req, res) {
             fiber_g: toNumber(per.fiber_g),
           },
           confident: d.confident !== false,
+          flags: (Array.isArray(d.flags) ? d.flags : [])
+            .map((f) => allowed.find((w) => w.toLowerCase() === String(f).trim().toLowerCase()))
+            .filter((f, i, a) => f && a.indexOf(f) === i),
         };
       });
     return res.status(200).json({ dishes, note: String(input.note || "") });

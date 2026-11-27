@@ -1,5 +1,5 @@
 import { allowRequest } from "../lib/rateLimit.js";
-import { setCors, callClaudeForMeal, knownFoodsText, ITEMS_JSON_SHAPE } from "../lib/claude.js";
+import { setCors, callClaudeForMeal, knownFoodsText, prefsText, ITEMS_JSON_SHAPE } from "../lib/claude.js";
 
 // This runs on Vercel's servers, NOT on the phone. This is what keeps your
 // API key private -- the app never sees it, it only talks to this endpoint.
@@ -23,7 +23,7 @@ export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
   if (!allowRequest(req, res, "analyze", 30)) return;
 
-  const { image, mediaType, images, knownFoods, description, alreadyCounted } = req.body || {};
+  const { image, mediaType, images, knownFoods, description, alreadyCounted, checks } = req.body || {};
   // New app versions send `images` (up to 3 angles); older ones send one `image`.
   const photos = Array.isArray(images) && images.length > 0
     ? images.filter((p) => p && typeof p.data === "string").slice(0, MAX_PHOTOS)
@@ -52,10 +52,11 @@ export default async function handler(req, res) {
 
   try {
     const result = await callClaudeForMeal({
+      checks,
       system: SYSTEM_PROMPT,
       content: [
         ...photos.map((p) => ({ type: "image", source: { type: "base64", media_type: p.mediaType || "image/jpeg", data: p.data } })),
-        { type: "text", text: intro + said + countedText + knownFoodsText(knownFoods) },
+        { type: "text", text: intro + said + countedText + knownFoodsText(knownFoods) + prefsText(checks) },
       ],
     });
     return res.status(200).json(result);

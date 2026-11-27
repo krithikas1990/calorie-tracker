@@ -38,7 +38,7 @@ export default async function handler(req, res) {
   if (code.length < 8 || code.length > 14) return res.status(400).json({ error: "That doesn't look like a barcode number" });
 
   try {
-    const fields = "product_name,product_name_en,brands,quantity,product_quantity,product_quantity_unit,serving_quantity,nutriments";
+    const fields = "product_name,product_name_en,brands,quantity,product_quantity,product_quantity_unit,serving_quantity,nutriments,allergens_tags,traces_tags";
     const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=${fields}`, {
       headers: { "User-Agent": "DailyValue/0.1 (personal calorie tracker)" },
     });
@@ -61,6 +61,7 @@ export default async function handler(req, res) {
         pack_grams: packGrams(p),
         serving_grams: toNumber(p.serving_quantity) || null,
         per100g: nutrition,
+        allergen_tags: [...(p.allergens_tags || []), ...(p.traces_tags || [])].filter((t) => typeof t === "string").slice(0, 20),
         source: "Open Food Facts",
       },
     });

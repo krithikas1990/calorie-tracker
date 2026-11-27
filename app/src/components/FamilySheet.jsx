@@ -27,7 +27,7 @@ function Stepper({ value, onChange, step = 0.5, min = 0, label, format = (v) => 
 // Whole family meal: step 1 what was cooked (photo of the pots and/or a
 // list), step 2 your share. What's left in the pots becomes leftovers.
 // Calls onSave({ slot, people, items, leftovers: [{ dish, katoris }] }).
-export function FamilySheet({ householdSize, knownFoods, onSave, onClose }) {
+export function FamilySheet({ householdSize, knownFoods, checks, onSave, onClose }) {
   const [step, setStep] = useState(1);
   const [slot, setSlot] = useState(currentSlot());
   const [photos, setPhotos] = useState([]); // [{ file, url }]
@@ -51,7 +51,7 @@ export function FamilySheet({ householdSize, knownFoods, onSave, onClose }) {
     try {
       const b64 = [];
       for (const p of photos) b64.push(await fileToBase64(p.file));
-      const r = await estimateCooked({ photos: b64, text, knownFoods });
+      const r = await estimateCooked({ photos: b64, text, knownFoods, checks });
       if (!r.dishes.length) throw new Error(r.note || "Couldn't make out any dishes. Try listing them.");
       setDishes((prev) => [...prev, ...r.dishes]);
       setNote(r.note || "");

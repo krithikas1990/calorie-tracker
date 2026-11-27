@@ -42,6 +42,11 @@ const MEAL_TOOL = {
             fat_g: { type: "number" },
             fiber_g: { type: "number" },
             confident: { type: "boolean" },
+            flags: {
+              type: "array",
+              items: { type: "string" },
+              description: "Only if the person gave you a list to check: the exact words from that list this item may contain or break. Otherwise empty.",
+            },
           },
           required: ["name", "estimated_grams", "calories", "protein_g", "carbs_g", "fat_g", "fiber_g", "confident"],
         },
@@ -93,8 +98,50 @@ export async function callClaudeTool({ system, content, tool, maxTokens = 1500 }
   return block.input;
 }
 
+// ---- food preferences ----
+// `checks` comes from the app: { allergies: [], avoid: [], diet: { word, rule, vegDay } | null, cuisines: [] }.
+
+const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 40)).slice(0, 20) : []);
+
+// The words an item may be flagged with, exactly as the app knows them.
+export function flagWords(checks) {
+  if (!checks || typeof checks !== "object") return [];
+  const words = [...list(checks.allergies), ...list(checks.avoid)];
+  if (checks.diet && typeof checks.diet.word === "string") words.push(checks.diet.word.slice(0, 40));
+  return words;
+}
+
+// Prompt lines: cuisine for naming, and the lists to check each item against.
+export function prefsText(checks) {
+  if (!checks || typeof checks !== "object") return "";
+  const lines = [];
+  const cuisines = list(checks.cuisines);
+  if (cuisines.length) lines.push(`This household mostly eats ${cuisines.join(", ")} food. When a dish is ambiguous, prefer names from that cuisine (e.g. idli rather than dumpling for South Indian).`);
+  const allergies = list(checks.allergies);
+  const avoid = list(checks.avoid);
+  const diet = checks.diet && typeof checks.diet.word === "string" ? checks.diet : null;
+  if (allergies.length || avoid.length || diet) {
+    lines.push("For each item, set flags to any of these exact words that apply, so the app can warn the person. Flag a likely hidden ingredient too (e.g. peanuts in groundnut chutney, milk in paneer or a curd-based dish, wheat in a roti), but don't flag things that are merely possible in any dish.");
+    if (allergies.length) lines.push(`- Allergies (flag with the allergy's exact word): ${allergies.join(", ")}`);
+    if (avoid.length) lines.push(`- Foods they don't eat (flag with the food's exact word): ${avoid.join(", ")}`);
+    if (diet) lines.push(`- Their diet today: ${String(diet.rule || "").slice(0, 120)}${diet.vegDay ? " (a veg-only day for them)" : ""}. Flag an item that breaks it with exactly "${diet.word}".`);
+  }
+  return lines.length ? `\n\n${lines.join("\n")}` : "";
+}
+
+function cleanFlags(flags, allowed) {
+  if (!Array.isArray(flags) || allowed.length === 0) return [];
+  const out = [];
+  for (const f of flags) {
+    const hit = allowed.find((w) => w.toLowerCase() === String(f).trim().toLowerCase());
+    if (hit && !out.includes(hit)) out.push(hit);
+  }
+  return out;
+}
+
 // Returns { items, note } for a meal, always well-formed.
-export async function callClaudeForMeal({ system, content, maxTokens = 1500 }) {
+export async function callClaudeForMeal({ system, content, maxTokens = 1500, checks = null }) {
+  const allowed = flagWords(checks);
   const input = await callClaudeTool({ system, content, tool: MEAL_TOOL, maxTokens });
   if (!Array.isArray(input.items)) {
     const err = new Error("The estimate came back incomplete. Please try again.");
@@ -112,6 +159,7 @@ export async function callClaudeForMeal({ system, content, maxTokens = 1500 }) {
       fat_g: toNumber(it.fat_g),
       fiber_g: toNumber(it.fiber_g),
       confident: it.confident !== false,
+      flags: cleanFlags(it.flags, allowed),
     }));
   return { items, note: typeof input.note === "string" ? input.note : "" };
 }
