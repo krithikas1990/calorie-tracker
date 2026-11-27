@@ -13,4 +13,10 @@ ext {
     androidxJunitVersion = '1.1.5'
     androidxEspressoCoreVersion = '3.5.1'
     cordovaAndroidVersion = '10.1.1'
+    // Barcode scanner add-on: newer CameraX, whose native library is
+    // aligned for Android's 16 KB memory pages.
+    androidxCameraCamera2Version = '1.4.1'
+    androidxCameraCoreVersion = '1.4.1'
+    androidxCameraLifecycleVersion = '1.4.1'
+    androidxCameraViewVersion = '1.4.1'
 }

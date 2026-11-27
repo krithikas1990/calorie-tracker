@@ -3,16 +3,18 @@ import { Trash2, Loader2, ChevronLeft } from "lucide-react";
 import { storageGet, storageSet } from "../storage.js";
 import { INK, PAPER, MUTED } from "../theme.js";
 import { sumMeal, sumDay } from "../lib/meals.js";
-import { deletePhoto } from "../lib/photos.js";
+import { deletePhoto, mealPhotoPaths } from "../lib/photos.js";
 import { MealPhoto } from "./MealPhoto.jsx";
+import { PhotoViewer } from "./PhotoViewer.jsx";
 
 export function DayDetail({ date, onBack, onDayChanged, backLabel = "BACK TO TRENDS" }) {
   const [dayMeals, setDayMeals] = useState(null);
+  const [viewing, setViewing] = useState(null); // meal whose photos are open (view only)
 
   const handleDeleteMeal = async (meal) => {
     if (!window.confirm("Delete this meal? This can't be undone.")) return;
     const remaining = (dayMeals || []).filter((m) => m.id !== meal.id);
-    if (meal.photoPath) await deletePhoto(meal.photoPath);
+    for (const p of mealPhotoPaths(meal)) await deletePhoto(p);
     setDayMeals(remaining);
     try {
       await storageSet(`day:${date}`, JSON.stringify(remaining));
@@ -65,7 +67,7 @@ export function DayDetail({ date, onBack, onDayChanged, backLabel = "BACK TO TRE
 
       {(dayMeals || []).map((meal) => (
         <div key={meal.id} style={{ background: PAPER, border: `2px solid ${INK}`, marginBottom: 12, padding: 12, display: "flex", gap: 12 }}>
-          <MealPhoto meal={meal} />
+          <MealPhoto meal={meal} onOpen={setViewing} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
               <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED }}>{meal.time}</div>
@@ -85,6 +87,8 @@ export function DayDetail({ date, onBack, onDayChanged, backLabel = "BACK TO TRE
           </div>
         </div>
       ))}
+
+      {viewing && <PhotoViewer meal={viewing} onClose={() => setViewing(null)} />}
     </div>
   );
 }

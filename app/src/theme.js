@@ -4,3 +4,5 @@ export const PAPER = "#FAFAF7";
 export const BG = "#EFEBDD";
 export const MUTED = "#7A756A";
 export const DEFAULT_GOALS = { calories: 2000, protein: 90, carbs: 250, fat: 65, fiber: 30 };
+export const HIGHLIGHT = "#F4EBD3";
+export const HIGHLIGHT_TEXT = "#6B4E0C";

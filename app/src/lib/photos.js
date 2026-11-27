@@ -16,6 +16,19 @@ export async function loadPhoto(path) {
   return URL.createObjectURL(data);
 }
 
+// The photo as plain base64 (no data: prefix), for sending again to the
+// backend when you add another angle after reopening the app.
+export async function readPhotoBase64(path) {
+  const { data } = await Filesystem.readFile({ path, directory: Directory.Data });
+  if (typeof data === "string") return data;
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("Could not read photo"));
+    reader.readAsDataURL(data);
+  });
+}
+
 export async function deletePhoto(path) {
   try {
     await Filesystem.deleteFile({ path, directory: Directory.Data });
@@ -29,11 +42,16 @@ export async function deleteDays(dateKeys, historySummary) {
     try {
       const d = await storageGet(`day:${key}`);
       const parsed = d && d.value ? JSON.parse(d.value) : [];
-      for (const m of parsed) if (m.photoPath) await deletePhoto(m.photoPath);
+      for (const m of parsed) for (const p of mealPhotoPaths(m)) await deletePhoto(p);
     } catch (e) {}
     try { await storageDelete(`day:${key}`); } catch (e) {}
     delete nextSummary[key];
   }
   await storageSet("history-summary", JSON.stringify(nextSummary));
   return nextSummary;
+}
+
+// Every photo file a meal owns (the first photo plus any extra angles).
+export function mealPhotoPaths(meal) {
+  return [meal.photoPath, ...(meal.extraPhotoPaths || [])].filter(Boolean);
 }

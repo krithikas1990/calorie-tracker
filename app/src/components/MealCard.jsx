@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { Trash2, Loader2, ChevronDown, ChevronUp, AlertCircle, Minus, Plus, RotateCcw, Pencil, Check } from "lucide-react";
-import { MACRO_COLORS, INK, PAPER, MUTED } from "../theme.js";
+import { MACRO_COLORS, INK, PAPER, MUTED, HIGHLIGHT } from "../theme.js";
 import { sumMeal } from "../lib/meals.js";
 import { Rule, MacroBar } from "./ui.jsx";
 import { MealPhoto } from "./MealPhoto.jsx";
@@ -123,17 +123,33 @@ const stepperBtnStyle = {
   border: `1px solid ${INK}`, background: PAPER, cursor: "pointer", padding: 0,
 };
 
-export function MealCard({ meal, onDelete, onUpdateItemGrams, onResetItem, onRenameItem, onConfirmItem }) {
+const SOURCE_LABEL = { text: "TYPED", voice: "SAID", regular: "REGULAR", packaged: "PACK", family: "FAMILY MEAL", leftovers: "LEFTOVERS" };
+
+function loadingText(meal) {
+  if (meal.fixedRaw) return "Adding what else is on the plate…";
+  if (meal.source === "text" || meal.source === "voice") return meal.angleCount ? "Estimating calories from your words and photos…" : "Estimating calories…";
+  if ((meal.angleCount || 1) > 1) return `Reading ${meal.angleCount} angles…`;
+  return "Reading the plate…";
+}
+
+export function MealCard({ meal, maxAngles = 3, onAddAngle, onOpenPhotos, onRetry, onDelete, onUpdateItemGrams, onResetItem, onRenameItem, onConfirmItem }) {
   const [open, setOpen] = useState(false);
   const totals = useMemo(() => sumMeal(meal.items || []), [meal.items]);
+  const isPhoto = meal.source === "photo" || (!meal.source && Boolean(meal.photoPath || meal.imageUrl));
+  const isDescribed = meal.source === "text" || meal.source === "voice" || Boolean(meal.fixedRaw);
+  const savedPhotos = [meal.photoPath, ...(meal.extraPhotoPaths || [])].filter(Boolean).length;
+  const angles = meal.angleCount != null ? meal.angleCount : savedPhotos || (isPhoto ? 1 : 0);
+  const canAddAngle = (isPhoto || isDescribed) && onAddAngle && meal.status !== "loading" && angles < maxAngles;
 
   return (
     <div style={{ background: PAPER, border: `2px solid ${INK}`, marginBottom: 16 }}>
       <div style={{ display: "flex", gap: 12, padding: 12 }}>
-        <MealPhoto meal={meal} />
+        <MealPhoto meal={meal} onOpen={onOpenPhotos} />
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-            <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED }}>{meal.time}</div>
+            <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED }}>
+              {meal.time}{SOURCE_LABEL[meal.source] ? ` · ${SOURCE_LABEL[meal.source]}` : ""}{angles > 1 ? ` · ${angles} PHOTOS` : ""}
+            </div>
             <button onClick={() => onDelete(meal.id)} style={{ background: "none", border: "none", cursor: "pointer", color: INK, padding: 2 }} aria-label="Delete meal">
               <Trash2 size={16} />
             </button>
@@ -142,7 +158,7 @@ export function MealCard({ meal, onDelete, onUpdateItemGrams, onResetItem, onRen
           {meal.status === "loading" && (
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontFamily: "'Archivo', sans-serif", fontSize: 13, color: INK }}>
               <Loader2 size={16} className="spin" />
-              Reading the plate…
+              {loadingText(meal)}
             </div>
           )}
 
@@ -151,6 +167,11 @@ export function MealCard({ meal, onDelete, onUpdateItemGrams, onResetItem, onRen
               <AlertCircle size={16} />
               {meal.error || "Couldn't analyze this photo."}
             </div>
+          )}
+          {meal.status === "error" && onRetry && (
+            <button onClick={() => onRetry(meal)} style={{ marginTop: 6, minHeight: 36, padding: "0 12px", background: PAPER, border: `2px solid ${INK}`, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 1, color: INK, cursor: "pointer" }}>
+              TRY AGAIN
+            </button>
           )}
 
           {meal.status === "done" && (
@@ -166,13 +187,16 @@ export function MealCard({ meal, onDelete, onUpdateItemGrams, onResetItem, onRen
                   {(meal.items || []).filter((i) => i.needs_confirm).length} item(s) to confirm
                 </div>
               )}
-              <button
-                onClick={() => setOpen((o) => !o)}
-                style={{ marginTop: 6, background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 0.5, color: INK, padding: 0 }}
-              >
-                {open ? "HIDE DETAIL" : "SHOW DETAIL"}
-                {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 6, flexWrap: "wrap" }}>
+                <button
+                  onClick={() => setOpen((o) => !o)}
+                  style={{ minHeight: 32, background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 0.5, color: INK, padding: 0 }}
+                >
+                  {open ? "HIDE DETAIL" : "SHOW DETAIL"}
+                  {open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+                {canAddAngle && <AngleButton onClick={() => onAddAngle(meal.id)} angles={angles} maxAngles={maxAngles} />}
+              </div>
             </>
           )}
         </div>
@@ -197,9 +221,22 @@ export function MealCard({ meal, onDelete, onUpdateItemGrams, onResetItem, onRen
             ))}
           </div>
 
+          {meal.description && <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, color: "#4A4636", marginTop: 6 }}>You said: “{meal.description}”</div>}
           {meal.note && <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 10, color: "#A39E8F", marginTop: 6, fontStyle: "italic" }}>{meal.note}</div>}
         </div>
       )}
     </div>
+  );
+}
+
+function AngleButton({ onClick, angles, maxAngles }) {
+  return (
+    <button
+      onClick={onClick}
+      aria-label={angles === 0 ? "Add a photo of this meal" : `Add another angle of this meal, ${angles} of ${maxAngles} photos so far`}
+      style={{ minHeight: 32, padding: "0 10px", background: HIGHLIGHT, border: `2px dashed ${INK}`, display: "flex", alignItems: "center", gap: 4, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 0.5, color: INK, cursor: "pointer" }}
+    >
+      <Plus size={13} /> {angles === 0 ? "PHOTO" : `ANGLE (${angles}/${maxAngles})`}
+    </button>
   );
 }

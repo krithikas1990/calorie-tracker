@@ -1,18 +1,33 @@
 import React, { useState, useRef, useMemo, useEffect } from "react";
-import { Camera, Settings, TrendingUp, CalendarDays, Upload } from "lucide-react";
-import { Capacitor } from "@capacitor/core";
-import { Camera as CapCamera, CameraResultType, CameraSource } from "@capacitor/camera";
+import { Settings, TrendingUp, CalendarDays, Undo2 } from "lucide-react";
 import { storageGet, storageSet } from "./storage.js";
 import { MACRO_COLORS, INK, PAPER, BG, MUTED, DEFAULT_GOALS } from "./theme.js";
-import { uid, dateKey, MAX_DIMENSION, fileToBase64, normalizeItems, recomputeItem, sumDay } from "./lib/meals.js";
-import { savePhoto, deletePhoto, deleteDays } from "./lib/photos.js";
-import { analyzeMealImage, fetchNutrition } from "./api.js";
+import { uid, dateKey, fileToBase64, normalizeItems, recomputeItem, sumDay } from "./lib/meals.js";
+import { savePhoto, deletePhoto, deleteDays, readPhotoBase64, mealPhotoPaths } from "./lib/photos.js";
+import { loadPastMeals, buildRegulars, cloneItems } from "./lib/regulars.js";
+import { loadKitchen, saveProducts, savePots, saveHouseholdSize, packItem, upsertProduct, dishItem } from "./lib/kitchen.js";
+import { analyzeMealImage, describeMeal, fetchNutrition } from "./api.js";
+import { capturePhoto, CameraSource } from "./lib/capture.js";
 import { Rule, MacroBar } from "./components/ui.jsx";
 import { MealCard } from "./components/MealCard.jsx";
 import { GoalsModal } from "./components/GoalsModal.jsx";
 import { CalendarView } from "./components/CalendarView.jsx";
 import { TrendsView } from "./components/TrendsView.jsx";
 import { CoachView } from "./components/CoachView.jsx";
+import { RegularsStrip, RegularsListSheet } from "./components/Regulars.jsx";
+import { LogSheet } from "./components/LogSheet.jsx";
+import { LogDock } from "./components/LogDock.jsx";
+import { DescribeSheet } from "./components/DescribeSheet.jsx";
+import { PhotoViewer } from "./components/PhotoViewer.jsx";
+import { BarcodeSheet } from "./components/BarcodeSheet.jsx";
+import { FamilySheet } from "./components/FamilySheet.jsx";
+import { LeftoversSheet } from "./components/LeftoversSheet.jsx";
+
+const MAX_ANGLES = 3;
+
+function nowTime() {
+  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
 
 export default function App() {
   const [meals, setMeals] = useState([]);
@@ -23,8 +38,17 @@ export default function App() {
   const [tab, setTab] = useState("today");
   const [showGoals, setShowGoals] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const fileInputRef = useRef(null);
   const [today, setToday] = useState(() => dateKey());
+  const [showLogSheet, setShowLogSheet] = useState(false);
+  const [showAllRegulars, setShowAllRegulars] = useState(false);
+  const [describeMode, setDescribeMode] = useState(null); // "text" | "voice" | null
+  const [pastMeals, setPastMeals] = useState([]);
+  const [toast, setToast] = useState(null); // { text, undoId }
+  const [viewingPhotosOf, setViewingPhotosOf] = useState(null); // meal id
+  const [sheet, setSheet] = useState(null); // "barcode" | "family" | "leftovers" | null
+  const [kitchen, setKitchen] = useState({ products: [], pots: [], householdSize: 4 });
+  const photoCache = useRef(new Map()); // meal id -> base64 photos sent so far
+  const analysisRun = useRef(new Map()); // meal id -> latest request number
 
   // If the app stays open past midnight, switch to the new day instead of
   // saving yesterday's meals under the new date.
@@ -91,62 +115,271 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [meals, loaded]);
 
+  // Past days' meals, for working out your regulars. Reloaded on a new day.
+  useEffect(() => {
+    if (!loaded) return;
+    loadPastMeals(historySummary, today).then(setPastMeals).catch(() => {});
+    loadKitchen().then(setKitchen).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, today]);
+
+  const regulars = useMemo(() => {
+    const todays = meals
+      .filter((m) => m.status === "done" && (m.items || []).length > 0)
+      .slice()
+      .reverse()
+      .map((m) => ({ day: today, time: m.time, loggedAt: m.loggedAt, items: m.items }));
+    return buildRegulars([...pastMeals, ...todays]);
+  }, [pastMeals, meals, today]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 5000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
   const dayTotals = useMemo(() => sumDay(meals), [meals]);
 
-  const handleFileSelected = async (e) => {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    if (!file) return;
-    await processFile(file);
+  // Photo from the dock / Log a meal: a new meal.
+  const takePhoto = async (source) => {
+    setShowLogSheet(false);
+    const file = await capturePhoto(source);
+    if (file) await addPhotoToMeal(file, null);
   };
 
-  const takePhoto = async (source) => {
-    if (!Capacitor.isNativePlatform()) {
-      if (fileInputRef.current) fileInputRef.current.click();
+  // Works out a meal from whatever it has: its photos (up to 3 angles), what
+  // was said for typed or spoken meals, and items already counted exactly
+  // (`fixedRaw`: a pack's label values, family pots, leftovers), which stay
+  // as they are while the photo adds anything else on the plate.
+  // Only the newest request counts.
+  const analyseMeal = async (id, photos, description, fixedRaw = []) => {
+    const fixedItems = normalizeItems(fixedRaw);
+    if (photos.length === 0 && !description) {
+      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items: fixedItems, error: null, note: undefined } : m)));
       return;
     }
+    const run = (analysisRun.current.get(id) || 0) + 1;
+    analysisRun.current.set(id, run);
+    setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "loading", error: null } : m)));
     try {
-      const photo = await CapCamera.getPhoto({
-        source,
-        resultType: CameraResultType.DataUrl,
-        quality: 85,
-        width: MAX_DIMENSION,
-        correctOrientation: true,
-      });
-      const blob = await (await fetch(photo.dataUrl)).blob();
-      await processFile(new File([blob], "meal.jpg", { type: blob.type || "image/jpeg" }));
-    } catch (e) {
-      console.log("Photo cancelled or unavailable", e);
-    }
-  };
-
-  const processFile = async (file) => {
-
-    const id = uid();
-    const imageUrl = URL.createObjectURL(file);
-    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
-    setMeals((prev) => [{ id, imageUrl, time, status: "loading", items: [] }, ...prev]);
-
-    try {
-      const base64 = await fileToBase64(file);
-      try {
-        const photoPath = await savePhoto(id, base64);
-        setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, photoPath } : m)));
-      } catch (e) {
-        console.error("Photo save failed", e);
-      }
-      const result = await analyzeMealImage(base64, "image/jpeg", foodDictionary);
-      const items = normalizeItems(result.items);
+      const counted = fixedRaw.map((it) => ({ name: it.name, grams: it.estimated_grams }));
+      const result = photos.length > 0
+        ? await analyzeMealImage(photos, foodDictionary, description, counted)
+        : await describeMeal(description || "", foodDictionary);
+      if (analysisRun.current.get(id) !== run) return; // a newer photo superseded this
+      const items = [...fixedItems, ...normalizeItems(result.items)];
+      if (items.length === 0) throw new Error(result.note || "Couldn't find any food. Try another photo or name the dishes.");
       setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items, note: result.note } : m)));
     } catch (err) {
+      if (analysisRun.current.get(id) !== run) return;
       setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "error", error: err.message || "Analysis failed" } : m)));
     }
   };
 
+  // Every photo of a meal as base64: from memory, or from the saved files
+  // if the app was restarted since.
+  const photosForMeal = async (meal) => {
+    const cached = photoCache.current.get(meal.id);
+    if (cached && cached.length >= mealPhotoPaths(meal).length) return cached;
+    const out = [];
+    for (const p of mealPhotoPaths(meal)) {
+      try { out.push(await readPhotoBase64(p)); } catch (e) {}
+    }
+    return out;
+  };
+
+  // Saves a photo on the phone and records it on the meal (first photo or an extra angle).
+  const storePhoto = async (id, base64, index, file) => {
+    const isFirst = index === 0;
+    if (isFirst && file) {
+      const imageUrl = URL.createObjectURL(file);
+      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, imageUrl } : m)));
+    }
+    try {
+      const path = await savePhoto(isFirst ? id : `${id}-${index + 1}`, base64);
+      setMeals((prev) => prev.map((m) => {
+        if (m.id !== id) return m;
+        return isFirst ? { ...m, photoPath: path } : { ...m, extraPhotoPaths: [...(m.extraPhotoPaths || []), path] };
+      }));
+    } catch (e) {
+      console.error("Photo save failed", e);
+    }
+  };
+
+  // mealId null: a new photo meal. Otherwise another photo of that meal,
+  // which can be a typed or spoken meal getting its first photo.
+  const addPhotoToMeal = async (file, mealId) => {
+    const existing = mealId ? meals.find((m) => m.id === mealId) : null;
+    const id = existing ? existing.id : uid();
+    if (!existing) {
+      setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source: "photo", status: "loading", items: [] }, ...prev]);
+    }
+
+    let base64;
+    try {
+      base64 = await fileToBase64(file);
+    } catch (err) {
+      if (!existing) setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "error", error: err.message || "Could not read photo" } : m)));
+      return;
+    }
+
+    const earlier = existing ? await photosForMeal(existing) : [];
+    if (earlier.length >= MAX_ANGLES) return;
+    const photos = [...earlier, base64];
+    photoCache.current.set(id, photos);
+    setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: photos.length } : m)));
+    await storePhoto(id, base64, photos.length - 1, file);
+    await analyseMeal(id, photos, existing ? existing.description : undefined, existing ? existing.fixedRaw : undefined);
+  };
+
+  // "+ ANGLE" / "+ PHOTO" on a meal card: Android asks camera or gallery.
+  const handleAddAngle = async (mealId) => {
+    const file = await capturePhoto(CameraSource.Prompt);
+    if (file) await addPhotoToMeal(file, mealId);
+  };
+
+  // Typed or spoken meals, optionally with photos picked in the same sheet.
+  const handleDescribe = async (text, files = []) => {
+    const id = uid();
+    const source = describeMode === "voice" ? "voice" : "text";
+    setDescribeMode(null);
+    setShowLogSheet(false);
+    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source, description: text, status: "loading", items: [] }, ...prev]);
+    const photos = [];
+    for (const file of files.slice(0, MAX_ANGLES)) {
+      try {
+        const base64 = await fileToBase64(file);
+        photos.push(base64);
+        await storePhoto(id, base64, photos.length - 1, file);
+      } catch (e) {
+        console.error("Could not read photo", e);
+      }
+    }
+    if (photos.length > 0) {
+      photoCache.current.set(id, photos);
+      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: photos.length } : m)));
+    }
+    await analyseMeal(id, photos, text);
+  };
+
+  // Removes one photo and works the meal out again from what's left.
+  // The only photo of a photo meal takes the meal with it.
+  const handleRemovePhoto = async (mealId, idx) => {
+    const meal = meals.find((m) => m.id === mealId);
+    if (!meal) return;
+    const paths = mealPhotoPaths(meal);
+    if (paths.length <= 1 && !meal.description && !meal.fixedRaw) {
+      setViewingPhotosOf(null);
+      handleDelete(mealId);
+      return;
+    }
+    const cached = photoCache.current.get(mealId);
+    const photos = cached && cached.length === paths.length ? cached.slice() : await photosForMeal(meal);
+    photos.splice(idx, 1);
+    const rest = paths.filter((_, i) => i !== idx);
+    if (paths[idx]) deletePhoto(paths[idx]);
+    photoCache.current.set(mealId, photos);
+    setMeals((prev) => prev.map((m) => (m.id === mealId
+      ? { ...m, photoPath: rest[0], extraPhotoPaths: rest.slice(1), imageUrl: idx === 0 ? undefined : m.imageUrl, angleCount: rest.length }
+      : m)));
+    if (rest.length === 0) setViewingPhotosOf(null);
+    await analyseMeal(mealId, photos, meal.description, meal.fixedRaw);
+  };
+
+  const handleRetry = async (meal) => {
+    const photos = await photosForMeal(meal);
+    if (photos.length === 0 && !meal.description && !meal.fixedRaw) return;
+    analyseMeal(meal.id, photos, meal.description, meal.fixedRaw);
+  };
+
+  // A meal made of exactly-known items (pack, family pot, leftovers), with an
+  // optional plate photo for whatever else was eaten with it.
+  const addCountedMeal = async ({ source, fixedRaw, plateFile, toastText }) => {
+    const id = uid();
+    setSheet(null);
+    setShowLogSheet(false);
+    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source, fixedRaw, status: plateFile ? "loading" : "done", items: normalizeItems(fixedRaw) }, ...prev]);
+    if (!plateFile) {
+      if (toastText) setToast({ text: toastText });
+      return;
+    }
+    try {
+      const base64 = await fileToBase64(plateFile);
+      photoCache.current.set(id, [base64]);
+      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: 1 } : m)));
+      await storePhoto(id, base64, 0, plateFile);
+      await analyseMeal(id, [base64], undefined, fixedRaw);
+    } catch (e) {
+      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items: normalizeItems(fixedRaw) } : m)));
+    }
+  };
+
+  const updateKitchen = (patch) => {
+    setKitchen((k) => {
+      const next = { ...k, ...patch };
+      if (patch.products) saveProducts(next.products).catch(() => {});
+      if (patch.pots) savePots(next.pots).catch(() => {});
+      if (patch.householdSize) saveHouseholdSize(next.householdSize).catch(() => {});
+      return next;
+    });
+  };
+
+  // Barcode: grams of a pack, optionally the rest kept as an open pack.
+  const handleAddPack = ({ product, grams, keepOpen, plateFile }) => {
+    updateKitchen({ products: upsertProduct(kitchen.products, product, keepOpen) });
+    const item = packItem(product, grams);
+    addCountedMeal({ source: "packaged", fixedRaw: [item], plateFile, toastText: `Added ${grams} g ${product.name} · ${Math.round(item.calories)} kcal` });
+  };
+
+  // Family meal: your share becomes your meal, what's left becomes leftovers.
+  const handleFamilySave = ({ slot, people, items, leftovers }) => {
+    const pots = leftovers.map((l) => ({
+      id: uid(),
+      name: l.dish.name,
+      cookedOn: today,
+      slot,
+      per_katori: l.dish.per_katori,
+      grams_per_katori: l.dish.grams_per_katori,
+      remainingKatoris: l.katoris,
+    }));
+    updateKitchen({ householdSize: people, pots: [...pots, ...kitchen.pots] });
+    const kcal = Math.round(items.reduce((a, it) => a + it.calories, 0));
+    addCountedMeal({ source: "family", fixedRaw: items, toastText: `Saved your ${slot} · ${kcal} kcal${pots.length ? ` · ${pots.length} leftover${pots.length > 1 ? "s" : ""} saved` : ""}` });
+  };
+
+  const handleEatLeftovers = ({ picks, freshFile }) => {
+    const byId = new Map(kitchen.pots.map((p) => [p.id, p]));
+    const items = picks.map((pk) => dishItem(byId.get(pk.potId), pk.katoris));
+    const pots = kitchen.pots
+      .map((p) => {
+        const pk = picks.find((x) => x.potId === p.id);
+        return pk ? { ...p, remainingKatoris: Math.max(0, p.remainingKatoris - pk.katoris) } : p;
+      })
+      .filter((p) => p.remainingKatoris > 0);
+    updateKitchen({ pots });
+    const kcal = Math.round(items.reduce((a, it) => a + it.calories, 0));
+    addCountedMeal({ source: "leftovers", fixedRaw: items, plateFile: freshFile, toastText: `Logged leftovers · ${kcal} kcal` });
+  };
+
+  const handleDiscardPot = (potId) => updateKitchen({ pots: kitchen.pots.filter((p) => p.id !== potId) });
+
+  const handleAddRegular = (r) => {
+    const id = uid();
+    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source: "regular", status: "done", items: cloneItems(r.items) }, ...prev]);
+    setShowLogSheet(false);
+    setShowAllRegulars(false);
+    setToast({ text: `Added ${r.title} · ${r.calories} kcal`, undoId: id });
+  };
+
+  const handleUndoToast = () => {
+    if (toast && toast.undoId) setMeals((prev) => prev.filter((m) => m.id !== toast.undoId));
+    setToast(null);
+  };
+
   const handleDelete = (id) => {
     const meal = meals.find((m) => m.id === id);
-    if (meal && meal.photoPath) deletePhoto(meal.photoPath);
+    if (meal) mealPhotoPaths(meal).forEach(deletePhoto);
+    photoCache.current.delete(id);
     setMeals((prev) => prev.filter((m) => m.id !== id));
   };
 
@@ -155,6 +388,15 @@ export default function App() {
       prev.map((m) => {
         if (m.id !== mealId) return m;
         const items = m.items.map((it, idx) => (idx === itemIdx ? recomputeItem(it, newGrams) : it));
+        // Keep an exactly-counted item's new amount if the plate is re-read later.
+        if (m.fixedRaw && itemIdx < m.fixedRaw.length) {
+          const fixedRaw = m.fixedRaw.map((raw, idx) => {
+            if (idx !== itemIdx || !raw.estimated_grams) return raw;
+            const f = newGrams / raw.estimated_grams;
+            return { ...raw, estimated_grams: newGrams, calories: raw.calories * f, protein_g: raw.protein_g * f, carbs_g: raw.carbs_g * f, fat_g: raw.fat_g * f, fiber_g: raw.fiber_g * f };
+          });
+          return { ...m, items, fixedRaw };
+        }
         return { ...m, items };
       })
     );
@@ -266,7 +508,7 @@ export default function App() {
 
   const handleResetToday = () => {
     if (!window.confirm("Clear all of today's meals and photos? This can't be undone.")) return;
-    meals.forEach((m) => m.photoPath && deletePhoto(m.photoPath));
+    meals.forEach((m) => mealPhotoPaths(m).forEach(deletePhoto));
     setMeals([]);
     setShowGoals(false);
   };
@@ -274,7 +516,7 @@ export default function App() {
   const pct = (val, goalVal) => Math.min(100, goalVal > 0 ? (val / goalVal) * 100 : 0);
 
   return (
-    <div style={{ minHeight: "100vh", background: BG, fontFamily: "'Archivo', sans-serif", display: "flex", justifyContent: "center", padding: "20px 12px 90px 12px" }}>
+    <div style={{ minHeight: "100vh", background: BG, fontFamily: "'Archivo', sans-serif", display: "flex", justifyContent: "center", padding: "20px 12px 120px 12px" }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Fraunces:wght@600;700&family=Archivo:wght@400;500;700;800&display=swap');
         .spin { animation: spin 1s linear infinite; }
@@ -314,6 +556,8 @@ export default function App() {
               </div>
             </div>
 
+            <RegularsStrip regulars={regulars} onAdd={handleAddRegular} onShowAll={() => setShowAllRegulars(true)} />
+
             <div style={{ background: PAPER, border: `3px solid ${INK}`, padding: 16, marginBottom: 20 }}>
               <Rule thick />
               <div style={{ paddingTop: 10, display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
@@ -341,36 +585,20 @@ export default function App() {
               </div>
             </div>
 
-            <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
-              <button
-                onClick={() => takePhoto(CameraSource.Camera)}
-                style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, background: INK, color: PAPER, border: "none", padding: "14px 0", fontFamily: "'Archivo', sans-serif", fontWeight: 800, fontSize: 13, letterSpacing: 1, cursor: "pointer" }}
-              >
-                <Camera size={18} /> TAKE PHOTO
-              </button>
-              <button
-                onClick={() => takePhoto(CameraSource.Photos)}
-                style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 8, background: PAPER, color: INK, border: `2px solid ${INK}`, padding: "12px 0", fontFamily: "'Archivo', sans-serif", fontWeight: 800, fontSize: 13, letterSpacing: 1, cursor: "pointer" }}
-              >
-                <Upload size={18} /> FROM GALLERY
-              </button>
-            </div>
-            <input ref={fileInputRef} type="file" accept="image/*" onChange={handleFileSelected} />
-
             <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED, marginBottom: 10 }}>MEALS</div>
 
             {meals.length === 0 && (
               <div style={{ border: "2px dashed #C9C4B4", padding: "30px 16px", textAlign: "center", color: "#A39E8F", fontSize: 13, fontFamily: "'Archivo', sans-serif" }}>
-                No meals logged yet. Snap a photo of your first plate of the day to get started.
+                No meals logged yet. Tap + Log a meal below, or the camera or mic beside it.
               </div>
             )}
 
             {meals.map((meal) => (
-              <MealCard key={meal.id} meal={meal} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
+              <MealCard key={meal.id} meal={meal} maxAngles={MAX_ANGLES} onAddAngle={handleAddAngle} onOpenPhotos={(m) => setViewingPhotosOf(m.id)} onRetry={handleRetry} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
             ))}
 
             <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 10, color: "#A39E8F", marginTop: 20, textAlign: "center", lineHeight: 1.5 }}>
-              Estimates are computed from the photo alone using visual portion cues — tap any weight above to correct it. Your data is saved on this device.
+              Estimates come from your photos or description — tap any weight above to correct it. Your data is saved on this device.
             </div>
           </>
         ) : tab === "trends" ? (
@@ -381,6 +609,58 @@ export default function App() {
           <CoachView meals={meals} historySummary={historySummary} goals={goals} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
         )}
       </div>
+
+      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && (
+        <LogDock onSnap={() => takePhoto(CameraSource.Camera)} onLog={() => setShowLogSheet(true)} onSpeak={() => setDescribeMode("voice")} />
+      )}
+
+      {showLogSheet && (
+        <LogSheet
+          regulars={regulars}
+          onAddRegular={handleAddRegular}
+          onShowAllRegulars={() => { setShowLogSheet(false); setShowAllRegulars(true); }}
+          onSnap={() => takePhoto(CameraSource.Camera)}
+          onSpeak={() => { setShowLogSheet(false); setDescribeMode("voice"); }}
+          onGallery={() => takePhoto(CameraSource.Photos)}
+          onType={() => { setShowLogSheet(false); setDescribeMode("text"); }}
+          leftoversCount={kitchen.pots.length}
+          onBarcode={() => { setShowLogSheet(false); setSheet("barcode"); }}
+          onLeftovers={() => { setShowLogSheet(false); setSheet("leftovers"); }}
+          onFamily={() => { setShowLogSheet(false); setSheet("family"); }}
+          onClose={() => setShowLogSheet(false)}
+        />
+      )}
+
+      {sheet === "barcode" && <BarcodeSheet products={kitchen.products} onAdd={handleAddPack} onClose={() => setSheet(null)} />}
+      {sheet === "family" && <FamilySheet householdSize={kitchen.householdSize} knownFoods={foodDictionary} onSave={handleFamilySave} onClose={() => setSheet(null)} />}
+      {sheet === "leftovers" && <LeftoversSheet pots={kitchen.pots} onLog={handleEatLeftovers} onDiscard={handleDiscardPot} onClose={() => setSheet(null)} />}
+
+      {showAllRegulars && <RegularsListSheet regulars={regulars} onAdd={handleAddRegular} onClose={() => setShowAllRegulars(false)} />}
+
+      {describeMode && <DescribeSheet key={describeMode} mode={describeMode} onSubmit={handleDescribe} onClose={() => setDescribeMode(null)} />}
+
+      {viewingPhotosOf && meals.find((m) => m.id === viewingPhotosOf) && (
+        <PhotoViewer
+          meal={meals.find((m) => m.id === viewingPhotosOf)}
+          maxPhotos={MAX_ANGLES}
+          onRemove={handleRemovePhoto}
+          onAdd={handleAddAngle}
+          onClose={() => setViewingPhotosOf(null)}
+        />
+      )}
+
+      {toast && (
+        <div role="status" style={{ position: "fixed", left: 12, right: 12, bottom: 104, zIndex: 70, display: "flex", justifyContent: "center" }}>
+          <div style={{ width: "100%", maxWidth: 420, background: INK, color: PAPER, padding: "10px 12px", display: "flex", alignItems: "center", gap: 10, fontFamily: "'Archivo', sans-serif", fontSize: 13 }}>
+            <span style={{ flex: 1 }}>{toast.text}</span>
+            {toast.undoId && (
+              <button onClick={handleUndoToast} style={{ minHeight: 36, background: "none", border: `1px solid ${PAPER}`, color: PAPER, padding: "0 10px", display: "flex", alignItems: "center", gap: 4, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 1, cursor: "pointer" }}>
+                <Undo2 size={14} /> UNDO
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {showGoals && <GoalsModal goals={goals} onSave={handleSaveGoals} onClose={() => setShowGoals(false)} onResetToday={handleResetToday} foodDictionary={foodDictionary} onRemoveFood={handleRemoveFood} onDeleteAll={handleDeleteAllHistory} />}
     </div>
