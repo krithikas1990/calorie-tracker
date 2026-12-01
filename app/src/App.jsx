@@ -24,6 +24,10 @@ import { BarcodeSheet } from "./components/BarcodeSheet.jsx";
 import { FamilySheet } from "./components/FamilySheet.jsx";
 import { LeftoversSheet } from "./components/LeftoversSheet.jsx";
 import { FoodPrefsSheet, PrefsNudge } from "./components/FoodPrefsSheet.jsx";
+import { WorkoutSheet } from "./components/WorkoutSheet.jsx";
+import { ActivityCard } from "./components/ActivityCard.jsx";
+import { loadWorkouts, saveWorkouts, loadWorkoutSettings, saveWorkoutSettings } from "./lib/workouts.js";
+import { healthConnectStatus, connectHealthConnect, readTodaysWorkouts, installHealthConnect } from "./lib/healthconnect.js";
 
 const MAX_ANGLES = 3;
 
@@ -52,6 +56,12 @@ export default function App() {
   const [prefs, setPrefs] = useState(DEFAULT_PREFS);
   const [showPrefs, setShowPrefs] = useState(false);
   const [nudgeLater, setNudgeLater] = useState(false);
+  const [workouts, setWorkouts] = useState([]);
+  const [workoutSettings, setWorkoutSettings] = useState({ weightKg: null, healthConnect: false, ignoredIds: [], lastSync: null });
+  const [hcAvailable, setHcAvailable] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState(null);
+  const [showWorkoutSheet, setShowWorkoutSheet] = useState(false);
   const photoCache = useRef(new Map()); // meal id -> base64 photos sent so far
   const analysisRun = useRef(new Map()); // meal id -> latest request number
 
@@ -126,6 +136,12 @@ export default function App() {
     loadPastMeals(historySummary, today).then(setPastMeals).catch(() => {});
     loadKitchen().then(setKitchen).catch(() => {});
     loadPrefs().then(setPrefs).catch(() => {});
+    Promise.all([loadWorkouts(today), loadWorkoutSettings()]).then(([list, ws]) => {
+      setWorkouts(list);
+      setWorkoutSettings(ws);
+      if (ws.healthConnect) syncHealthConnect(ws);
+    }).catch(() => {});
+    healthConnectStatus().then((r) => setHcAvailable(r.available)).catch(() => setHcAvailable(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, today]);
 
@@ -393,6 +409,88 @@ export default function App() {
     savePrefs(next).catch(() => {});
   };
 
+  // ---- workouts ----
+  const updateWorkouts = (fn) => {
+    setWorkouts((prev) => {
+      const next = fn(prev);
+      saveWorkouts(today, next).catch(() => {});
+      return next;
+    });
+  };
+  const updateWorkoutSettings = (patch) => {
+    setWorkoutSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveWorkoutSettings(next).catch(() => {});
+      return next;
+    });
+  };
+
+  const handleAddWorkout = (w, weightKg) => {
+    if (weightKg) updateWorkoutSettings({ weightKg });
+    updateWorkouts((prev) => [...prev, { ...w, id: uid(), source: "manual", startedAt: Date.now() }]);
+    setShowWorkoutSheet(false);
+    setToast({ text: `Added ${w.name.toLowerCase()} · ${w.kcal} kcal burned` });
+  };
+
+  // A Health Connect workout you remove stays hidden on later syncs.
+  const handleRemoveWorkout = (w) => {
+    if (!window.confirm(`Remove ${w.name} (${w.kcal} kcal)?`)) return;
+    updateWorkouts((prev) => prev.filter((x) => x.id !== w.id));
+    if (w.source === "healthconnect") updateWorkoutSettings({ ignoredIds: [...(workoutSettings.ignoredIds || []), w.id] });
+  };
+
+  // Replaces today's Health Connect workouts with a fresh read; hand-added ones stay.
+  async function syncHealthConnect(settings = workoutSettings) {
+    setSyncing(true);
+    setSyncError(null);
+    try {
+      const fresh = await readTodaysWorkouts(new Date());
+      const ignored = new Set(settings.ignoredIds || []);
+      updateWorkouts((prev) => {
+        const manual = prev.filter((w) => w.source !== "healthconnect");
+        const synced = fresh.filter((w) => !ignored.has(w.id) && w.minutes > 0);
+        return [...manual, ...synced].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+      });
+      updateWorkoutSettings({ lastSync: Date.now() });
+    } catch (e) {
+      setSyncError(`Couldn't read Health Connect: ${e.message || "unknown error"}. Check its permissions for this app.`);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  const handleConnectHealthConnect = async () => {
+    setSyncError(null);
+    const status = await healthConnectStatus();
+    if (!status.available) {
+      if (window.confirm("Health Connect isn't set up on this phone. Open the Play Store to install it?")) installHealthConnect().catch(() => {});
+      return;
+    }
+    try {
+      const ok = await connectHealthConnect();
+      if (!ok) {
+        setSyncError("Workouts permission wasn't given. Tap Connect again and allow Exercise.");
+        return;
+      }
+      const next = { ...workoutSettings, healthConnect: true };
+      updateWorkoutSettings({ healthConnect: true });
+      await syncHealthConnect(next);
+      setToast({ text: "Health Connect connected" });
+    } catch (e) {
+      setSyncError(`Couldn't connect: ${e.message || "unknown error"}`);
+    }
+  };
+
+  // Sync again when you come back to the app (after a run in Strava, say).
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && workoutSettings.healthConnect) syncHealthConnect();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workoutSettings.healthConnect, today]);
+
   const handleAddRegular = (r) => {
     const id = uid();
     setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source: "regular", status: "done", items: cloneItems(r.items) }, ...prev]);
@@ -623,6 +721,17 @@ export default function App() {
               </div>
             </div>
 
+            <ActivityCard
+              workouts={workouts}
+              hc={{ connected: workoutSettings.healthConnect, available: hcAvailable, lastSync: workoutSettings.lastSync }}
+              syncing={syncing}
+              syncError={syncError}
+              onAdd={() => setShowWorkoutSheet(true)}
+              onRemove={handleRemoveWorkout}
+              onConnect={handleConnectHealthConnect}
+              onSync={() => syncHealthConnect()}
+            />
+
             <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED, marginBottom: 10 }}>MEALS</div>
 
             {meals.length === 0 && (
@@ -644,11 +753,11 @@ export default function App() {
         ) : tab === "calendar" ? (
           <CalendarView historySummary={historySummary} onDayChanged={handleDayChanged} />
         ) : (
-          <CoachView meals={meals} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
+          <CoachView meals={meals} workouts={workouts} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
         )}
       </div>
 
-      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && (
+      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && !showWorkoutSheet && (
         <LogDock onSnap={() => takePhoto(CameraSource.Camera)} onLog={() => setShowLogSheet(true)} onSpeak={() => setDescribeMode("voice")} />
       )}
 
@@ -699,6 +808,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {showWorkoutSheet && <WorkoutSheet weightKg={workoutSettings.weightKg} onSave={handleAddWorkout} onClose={() => setShowWorkoutSheet(false)} />}
 
       {showPrefs && <FoodPrefsSheet prefs={prefs} onSave={handleSavePrefs} onClose={() => setShowPrefs(false)} />}
 

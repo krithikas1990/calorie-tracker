@@ -8,7 +8,7 @@ import { CoachReply } from "./CoachReply.jsx";
 
 const STARTERS = ["How was my protein this week?", "How did today go?", "What should I eat more of?"];
 
-export function CoachView({ meals, historySummary, goals, prefs, savedMessages, onMessagesChange }) {
+export function CoachView({ meals, workouts = [], historySummary, goals, prefs, savedMessages, onMessagesChange }) {
   const [messages, setMessages] = useState(savedMessages || [
     { role: "assistant", text: "Ask me anything about your meals. Type, tap the mic, or pick a question:" },
   ]);
@@ -58,7 +58,8 @@ export function CoachView({ meals, historySummary, goals, prefs, savedMessages, 
           fiber_g: Math.round(it.fiber_g),
         })),
       }));
-    return { goals, last14Days: days, todayMeals, prefs: prefs || undefined };
+    const todayWorkouts = workouts.map((w) => ({ name: w.name, minutes: w.minutes, kcalBurned: w.kcal, from: w.source === "healthconnect" ? w.app : "added by hand" }));
+    return { goals, last14Days: days, todayMeals, todayWorkouts, prefs: prefs || undefined };
   };
 
   const send = async (raw) => {

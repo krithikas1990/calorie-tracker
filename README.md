@@ -170,3 +170,12 @@ This pushes the current `backend/` folder to your existing Vercel project (same 
 - **Gradle sync fails in Android Studio** → usually fixed by File → Invalidate Caches / Restart.
 
 Come back and paste the exact error message any time you get stuck on a step — that's the fastest way through this.
+
+## Privacy
+
+Daily Value is a personal app. There are no accounts and no ads.
+
+- **Stored on your phone only:** meals, photos, workouts, goals, food preferences and food names.
+- **Sent to work out estimates:** meal photos, typed or spoken meal descriptions, and a short summary of your food preferences go to the app's backend, which passes them to Anthropic's Claude API to estimate nutrition. Coach questions are sent the same way with a summary of your recent logs. The backend doesn't keep them.
+- **Health Connect:** the app only *reads* your workouts, active calories and distance, to show calories burned on the Today screen. Nothing is written to Health Connect, and the data stays on your phone. You can remove access any time in Android Settings › Health Connect.
+- **Barcodes:** scanned numbers are looked up in Open Food Facts, a public product database.

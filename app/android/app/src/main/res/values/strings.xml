@@ -4,4 +4,6 @@
     <string name="title_activity_main">Calorie Tracker</string>
     <string name="package_name">com.example.calorietracker</string>
     <string name="custom_url_scheme">com.example.calorietracker</string>
+    <!-- Shown by Health Connect when you tap "privacy policy" on its permission screen -->
+    <string name="privacy_policy_url">https://github.com/krithikas1990/calorie-tracker#privacy</string>
 </resources>
