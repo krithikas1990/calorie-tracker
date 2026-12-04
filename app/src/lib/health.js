@@ -16,9 +16,9 @@ export const emptyDay = () => ({
   sleep: null, // { minutes, quality }
   weight: null, // kg
   mood: null, // index into MOODS
-  symptoms: [], // { name, severity, when }
+  symptoms: [], // { name, severity, when: ["Morning", "Night", ...] }
   temperature: null, // { value, unit }
-  note: "",
+  notes: [], // { text, at } — as many as you like through the day
   fasts: [], // finished fasts that ended today: { type, startedAt, endedAt }
   checkedInAt: null,
 });
@@ -32,7 +32,22 @@ async function readJson(key, fallback) {
   }
 }
 
-export const loadHealthDay = async (day) => ({ ...emptyDay(), ...(await readJson(`health:${day}`, {})) });
+// Older records kept one note string and one time of day per symptom.
+function normalizeDay(rec) {
+  const out = { ...emptyDay(), ...rec };
+  if (typeof out.note === "string" && out.note.trim() && !(rec.notes && rec.notes.length)) out.notes = [{ text: out.note.trim(), at: out.checkedInAt || null }];
+  delete out.note;
+  out.symptoms = (out.symptoms || []).map((s) => ({ ...s, when: Array.isArray(s.when) ? s.when : s.when ? [s.when] : [] }));
+  return out;
+}
+
+export const loadHealthDay = async (day) => normalizeDay(await readJson(`health:${day}`, {}));
+
+// "morning & night", in the order of the day.
+export const whenText = (when) => {
+  const list = WHEN.filter((w) => (when || []).includes(w));
+  return list.length ? list.join(" & ").toLowerCase() : "time not set";
+};
 export const saveHealthDay = (day, rec) => storageSet(`health:${day}`, JSON.stringify(rec));
 
 // The last `n` days (oldest first), for the week view and the coach.
@@ -92,9 +107,9 @@ export function healthForCoach(rec, settings) {
   if (rec.sleep) out.sleep = `${minutesText(rec.sleep.minutes)}, ${SLEEP_QUALITY[rec.sleep.quality] || "quality not given"}`;
   if (rec.weight) out.weightKg = rec.weight;
   if (rec.mood != null) out.mood = MOODS[rec.mood];
-  if (rec.symptoms.length) out.symptoms = rec.symptoms.map((s) => `${s.name} (${s.severity.toLowerCase()}, ${s.when.toLowerCase()})`);
+  if (rec.symptoms.length) out.symptoms = rec.symptoms.map((s) => `${s.name} (${s.severity.toLowerCase()}, ${whenText(s.when)})`);
   if (rec.temperature) out.temperature = `${rec.temperature.value} °${rec.temperature.unit}`;
-  if (rec.note) out.note = rec.note.slice(0, 300);
+  if (rec.notes && rec.notes.length) out.notes = rec.notes.slice(-10).map((n) => (n.at ? `${new Date(n.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}: ` : "") + n.text.slice(0, 200));
   if (settings.activeFast) out.fastingNow = `${settings.activeFast.type}, ${minutesText(fastElapsedMin(settings.activeFast))} so far`;
   return Object.keys(out).length ? out : null;
 }

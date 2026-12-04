@@ -1,7 +1,7 @@
 import React from "react";
 import { Plus } from "lucide-react";
 import { INK, PAPER, MUTED, HIGHLIGHT, MACRO_COLORS } from "../theme.js";
-import { MOODS, SLEEP_QUALITY, minutesText, fastElapsedMin, isFever } from "../lib/health.js";
+import { MOODS, SLEEP_QUALITY, minutesText, fastElapsedMin, isFever, whenText } from "../lib/health.js";
 
 const font = "'Archivo', sans-serif";
 
@@ -56,7 +56,7 @@ export function HealthCard({ rec, settings, weightChange, onCheckIn, onSymptoms,
         <Tile
           label="SYMPTOMS"
           value={sym ? sym.name : feverish ? "Fever" : "None"}
-          sub={sym ? `${sym.severity.toLowerCase()} · ${sym.when.toLowerCase()}${rec.symptoms.length > 1 ? ` · +${rec.symptoms.length - 1}` : ""}` : rec.temperature ? `${rec.temperature.value} °${rec.temperature.unit}` : "tap if unwell"}
+          sub={sym ? `${sym.severity.toLowerCase()} · ${whenText(sym.when)}${rec.symptoms.length > 1 ? ` · +${rec.symptoms.length - 1}` : ""}` : rec.temperature ? `${rec.temperature.value} °${rec.temperature.unit}` : rec.notes && rec.notes.length ? `${rec.notes.length} note${rec.notes.length > 1 ? "s" : ""} today` : "tap if unwell"}
           badge={Boolean(sym) || feverish}
           onClick={onSymptoms}
         />

@@ -4,7 +4,7 @@ import { INK, PAPER, MUTED, HIGHLIGHT, MACRO_COLORS } from "../theme.js";
 import { BottomSheet } from "./BottomSheet.jsx";
 import { listenOnce } from "../lib/speech.js";
 import {
-  MOODS, SLEEP_QUALITY, SYMPTOMS, SEVERITY, WHEN, FASTS,
+  MOODS, SLEEP_QUALITY, SYMPTOMS, SEVERITY, WHEN, FASTS, whenText,
   minutesText, cToF, fToC, isFever, fastElapsedMin,
 } from "../lib/health.js";
 
@@ -181,16 +181,21 @@ export function SymptomsSheet({ rec, tempUnit, onSave, onUnit, onClose }) {
   const [newName, setNewName] = useState("");
   const [unit, setUnit] = useState(rec.temperature ? rec.temperature.unit : tempUnit);
   const [temp, setTemp] = useState(rec.temperature ? rec.temperature.value : null);
-  const [note, setNote] = useState(rec.note || "");
+  const [note, setNote] = useState(""); // a new note each time; earlier ones are listed below
+  const [notes, setNotes] = useState(rec.notes || []);
   const [listening, setListening] = useState(false);
 
   const toggle = (name) => setPicked((p) => {
     const next = { ...p };
     if (next[name]) delete next[name];
-    else next[name] = { name, severity: "Mild", when: WHEN[Math.min(3, Math.floor(Math.max(0, new Date().getHours() - 6) / 5))] };
+    else next[name] = { name, severity: "Mild", when: [WHEN[Math.min(3, Math.floor(Math.max(0, new Date().getHours() - 6) / 5))]] };
     return next;
   });
   const setField = (name, k, v) => setPicked((p) => ({ ...p, [name]: { ...p[name], [k]: v } }));
+  const toggleWhen = (name, w) => setPicked((p) => {
+    const cur = p[name].when || [];
+    return { ...p, [name]: { ...p[name], when: cur.includes(w) ? cur.filter((x) => x !== w) : [...cur, w] } };
+  });
   const addCustom = () => {
     const n = newName.trim().slice(0, 30);
     if (n && !SYMPTOMS.includes(n) && !custom.includes(n)) { setCustom((c) => [...c, n]); toggle(n); }
@@ -246,8 +251,9 @@ export function SymptomsSheet({ rec, tempUnit, onSave, onUnit, onClose }) {
               {SEVERITY.map((v) => <Chip key={v} small label={v} on={s.severity === v} onClick={() => setField(s.name, "severity", v)} />)}
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6 }}>
-              {WHEN.map((v) => <Chip key={v} small label={v} on={s.when === v} onClick={() => setField(s.name, "when", v)} />)}
+              {WHEN.map((v) => <Chip key={v} small label={v} on={(s.when || []).includes(v)} onClick={() => toggleWhen(s.name, v)} />)}
             </div>
+            <div style={{ fontSize: 11, color: MUTED }}>When: pick all that apply ({whenText(s.when)}).</div>
           </div>
         ))}
 
@@ -275,17 +281,29 @@ export function SymptomsSheet({ rec, tempUnit, onSave, onUnit, onClose }) {
         </div>
 
         <div style={section}>
-          <div style={lab}>ANYTHING ELSE? (OPTIONAL)</div>
+          <div style={lab}>ADD A NOTE (OPTIONAL)</div>
           <div style={{ display: "flex", gap: 8 }}>
             <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} placeholder="e.g. started after the rajma at lunch" aria-label="Note" style={{ flex: 1, border: `2px solid ${INK}`, padding: 8, fontFamily: font, fontSize: 14, background: PAPER, color: INK, resize: "vertical" }} />
             <button onClick={speak} disabled={listening} aria-label="Say it" style={{ width: 48, background: PAPER, border: `2px solid ${INK}`, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", color: INK }}>
               {listening ? <Loader2 size={18} className="spin" /> : <Mic size={18} />}
             </button>
           </div>
+          {notes.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: 1, color: MUTED }}>EARLIER TODAY ({notes.length})</div>
+              {notes.map((n, i) => (
+                <div key={i} style={{ display: "flex", gap: 8, alignItems: "flex-start", background: PAPER, border: `1px solid ${INK}`, padding: "6px 8px", fontSize: 13 }}>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: MUTED, flexShrink: 0, paddingTop: 1 }}>{n.at ? new Date(n.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "earlier"}</span>
+                  <span style={{ flex: 1 }}>{n.text}</span>
+                  <button onClick={() => setNotes((list) => list.filter((_, k) => k !== i))} aria-label="Remove this note" style={{ background: "none", border: "none", padding: "0 4px", fontSize: 16, lineHeight: 1, color: MUTED, cursor: "pointer" }}>×</button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div style={{ fontSize: 11, color: MUTED, lineHeight: 1.45 }}>After about two weeks of logs, Insights can show which foods often came before a symptom: things that moved together, not causes.</div>
-        <button onClick={() => onSave({ symptoms: Object.values(picked), temperature, note: note.trim() })} style={primary}>SAVE</button>
+        <button onClick={() => onSave({ symptoms: Object.values(picked), temperature, notes: note.trim() ? [...notes, { text: note.trim().slice(0, 500), at: Date.now() }] : notes })} style={primary}>SAVE</button>
       </div>
     </BottomSheet>
   );

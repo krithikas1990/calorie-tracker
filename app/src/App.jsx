@@ -1,4 +1,5 @@
 import React, { useState, useRef, useMemo, useEffect } from "react";
+import { App as CapApp } from "@capacitor/app";
 import { Settings, TrendingUp, CalendarDays, Undo2, UtensilsCrossed } from "lucide-react";
 import { storageGet, storageSet } from "./storage.js";
 import { MACRO_COLORS, INK, PAPER, BG, MUTED, DEFAULT_GOALS } from "./theme.js";
@@ -9,15 +10,13 @@ import { loadPrefs, savePrefs, checksFor, prefsForCoach, prefsSummary, packFlags
 import { loadKitchen, saveProducts, savePots, saveHouseholdSize, packItem, upsertProduct, dishItem } from "./lib/kitchen.js";
 import { analyzeMealImage, describeMeal, fetchNutrition } from "./api.js";
 import { capturePhoto, CameraSource } from "./lib/capture.js";
-import { Rule, MacroBar } from "./components/ui.jsx";
 import { MealCard } from "./components/MealCard.jsx";
 import { GoalsModal } from "./components/GoalsModal.jsx";
 import { CalendarView } from "./components/CalendarView.jsx";
 import { TrendsView } from "./components/TrendsView.jsx";
 import { CoachView } from "./components/CoachView.jsx";
-import { RegularsStrip, RegularsListSheet } from "./components/Regulars.jsx";
+import { RegularsListSheet } from "./components/Regulars.jsx";
 import { LogSheet } from "./components/LogSheet.jsx";
-import { LogDock } from "./components/LogDock.jsx";
 import { DescribeSheet } from "./components/DescribeSheet.jsx";
 import { PhotoViewer } from "./components/PhotoViewer.jsx";
 import { BarcodeSheet } from "./components/BarcodeSheet.jsx";
@@ -26,7 +25,16 @@ import { LeftoversSheet } from "./components/LeftoversSheet.jsx";
 import { FoodPrefsSheet, PrefsNudge } from "./components/FoodPrefsSheet.jsx";
 import { WorkoutSheet } from "./components/WorkoutSheet.jsx";
 import { ActivityCard } from "./components/ActivityCard.jsx";
-import { HealthCard } from "./components/HealthCard.jsx";
+import { HomeCard, UsualBox, MissedNote } from "./components/HomeCard.jsx";
+import { PopCard } from "./components/PopCard.jsx";
+import { DietDetail } from "./components/DietDetail.jsx";
+import { DayMeals } from "./components/DayMeals.jsx";
+import { Welcome, greeting } from "./components/Welcome.jsx";
+import { loadHistory, slotStats, estimateDay, dayFraction, missedMeals, averageDays, slotStamp, mealSlot, SLOT_TIME } from "./lib/estimate.js";
+import { dietScore, contributors } from "./lib/dietscore.js";
+import { workOutGoals } from "./lib/goals.js";
+import { slotForHour } from "./lib/regulars.js";
+import { burnedTotal } from "./lib/workouts.js";
 import { CheckInSheet, SymptomsSheet, WaterSheet, FastSheet } from "./components/HealthSheets.jsx";
 import { HealthWeekView } from "./components/HealthWeekView.jsx";
 import { emptyDay, loadHealthDay, saveHealthDay, loadHealthSettings, saveHealthSettings, lastWeightBefore, healthForCoach } from "./lib/health.js";
@@ -72,7 +80,23 @@ export default function App() {
   const [healthSheet, setHealthSheet] = useState(null); // "checkin" | "symptoms" | "water" | "fast" | null
   const [trendsView, setTrendsView] = useState("food");
   const [healthRefresh, setHealthRefresh] = useState(0);
+  const [viewDay, setViewDay] = useState(null); // a past day opened from the calendar (its meals are in `meals`)
+  const [pastSlot, setPastSlot] = useState("lunch"); // which meal new entries on that past day are
+  const [pop, setPop] = useState(null); // "diet" | "meals" | "activity" | null
+  const [showWelcome, setShowWelcome] = useState(true);
+  const [history, setHistory] = useState([]); // past days' meals, for estimates
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [clock, setClock] = useState(() => Date.now());
   const photoCache = useRef(new Map()); // meal id -> base64 photos sent so far
+  const mealDay = useRef(new Map()); // meal id -> the day it belongs to
+  const nextSlot = useRef(null); // slot for the next meal logged today (from "Log dinner")
+  const storageQueue = useRef(Promise.resolve());
+  const hiddenAt = useRef(null);
+  const activeDay = viewDay || today;
+  const activeDayRef = useRef(activeDay);
+  activeDayRef.current = activeDay;
+  const viewDayRef = useRef(viewDay);
+  viewDayRef.current = viewDay;
   const analysisRun = useRef(new Map()); // meal id -> latest request number
 
   // If the app stays open past midnight, switch to the new day instead of
@@ -81,6 +105,7 @@ export default function App() {
     const checkDate = async () => {
       const now = dateKey();
       if (now === today) return;
+      if (viewDayRef.current) { setToday(now); return; } // a past day is open; today reloads when it closes
       setLoaded(false);
       let nextMeals = [];
       try {
@@ -125,13 +150,15 @@ export default function App() {
 
   useEffect(() => {
     if (!loaded) return;
+    const day = activeDay;
+    if (day !== today && meals.length === 0 && !historySummary[day]) return; // just looking at an empty past day
     const totals = sumDay(meals);
     const doneCount = meals.filter((m) => m.status === "done").length;
-    const nextSummary = { ...historySummary, [today]: { ...totals, mealCount: doneCount } };
+    const nextSummary = { ...historySummary, [day]: { ...totals, mealCount: doneCount } };
     setHistorySummary(nextSummary);
     (async () => {
       try {
-        await storageSet(`day:${today}`, JSON.stringify(meals));
+        await storageSet(`day:${day}`, JSON.stringify(meals));
         await storageSet("history-summary", JSON.stringify(nextSummary));
       } catch (e) {
         console.error("Storage save failed", e);
@@ -170,13 +197,72 @@ export default function App() {
     return buildRegulars([...pastMeals, ...todays]);
   }, [pastMeals, meals, today]);
 
+  // Past days' meals for estimating meals you didn't log. Reloaded on a new
+  // day and after a past day is edited.
+  useEffect(() => {
+    if (!loaded || viewDay) return;
+    loadHistory(historySummary, today).then(setHistory).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, today, viewDay, historyVersion]);
+
+  // Estimates depend on the time of day (dinner counts as missed after 10 pm).
+  useEffect(() => {
+    const t = setInterval(() => setClock(Date.now()), 5 * 60000);
+    return () => clearInterval(t);
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 5000);
     return () => clearTimeout(t);
   }, [toast]);
 
-  const dayTotals = useMemo(() => sumDay(meals), [meals]);
+  const stats = useMemo(() => slotStats(history, new Date(clock)), [history, clock]);
+  const missed = useMemo(() => missedMeals(history, new Date(clock)), [history, clock]);
+  const dayEst = useMemo(() => estimateDay(meals, stats, goals, activeDay, new Date(clock)), [meals, stats, goals, activeDay, clock]);
+  const score = useMemo(() => dietScore(dayEst.total, goals, dayFraction(meals, activeDay, new Date(clock))), [dayEst, goals, meals, activeDay, clock]);
+  const sources = useMemo(() => contributors(meals, dayEst.estimates), [meals, dayEst]);
+  const averages = useMemo(() => ({ 30: averageDays(historySummary, 30, today), 60: averageDays(historySummary, 60, today), 90: averageDays(historySummary, 90, today) }), [historySummary, today]);
+  const regularsFor = (slot) => regulars.filter((r) => r.mainSlot === slot);
+
+  // New meals: today at the current time, or on an open past day at the
+  // usual time of the meal you picked.
+  const addNewMeal = (id, fields, slot) => {
+    let stamp;
+    if (viewDay) {
+      stamp = { ...slotStamp(viewDay, slot || pastSlot), slot: slot || pastSlot };
+    } else {
+      const s = slot || nextSlot.current;
+      stamp = { time: nowTime(), loggedAt: Date.now(), ...(s ? { slot: s } : {}) };
+    }
+    nextSlot.current = null;
+    mealDay.current.set(id, activeDay);
+    setMeals((prev) => [{ id, ...stamp, ...fields }, ...prev]);
+  };
+
+  // Updates a meal that may still be working out after you've moved to
+  // another day: the change then goes straight to that day's saved meals.
+  const patchMeal = (id, fn) => {
+    const day = mealDay.current.get(id);
+    if (!day || day === activeDayRef.current) {
+      setMeals((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
+      return;
+    }
+    storageQueue.current = storageQueue.current.then(async () => {
+      try {
+        const d = await storageGet(`day:${day}`);
+        const list = d && d.value ? JSON.parse(d.value) : [];
+        const next = list.map((m) => (m.id === id ? fn(m) : m));
+        await storageSet(`day:${day}`, JSON.stringify(next));
+        const totals = sumDay(next);
+        setHistorySummary((h) => {
+          const n = { ...h, [day]: { ...totals, mealCount: next.filter((m) => m.status === "done").length } };
+          storageSet("history-summary", JSON.stringify(n)).catch(() => {});
+          return n;
+        });
+      } catch (e) {}
+    });
+  };
 
   // Photo from the dock / Log a meal: a new meal.
   const takePhoto = async (source) => {
@@ -193,12 +279,12 @@ export default function App() {
   const analyseMeal = async (id, photos, description, fixedRaw = []) => {
     const fixedItems = normalizeItems(fixedRaw);
     if (photos.length === 0 && !description) {
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items: fixedItems, error: null, note: undefined } : m)));
+      patchMeal(id, (m) => ({ ...m, status: "done", items: fixedItems, error: null, note: undefined }));
       return;
     }
     const run = (analysisRun.current.get(id) || 0) + 1;
     analysisRun.current.set(id, run);
-    setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "loading", error: null } : m)));
+    patchMeal(id, (m) => ({ ...m, status: "loading", error: null }));
     try {
       const counted = fixedRaw.map((it) => ({ name: it.name, grams: it.estimated_grams }));
       const result = photos.length > 0
@@ -207,10 +293,10 @@ export default function App() {
       if (analysisRun.current.get(id) !== run) return; // a newer photo superseded this
       const items = [...fixedItems, ...normalizeItems(result.items)];
       if (items.length === 0) throw new Error(result.note || "Couldn't find any food. Try another photo or name the dishes.");
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items, note: result.note } : m)));
+      patchMeal(id, (m) => ({ ...m, status: "done", items, note: result.note }));
     } catch (err) {
       if (analysisRun.current.get(id) !== run) return;
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "error", error: err.message || "Analysis failed" } : m)));
+      patchMeal(id, (m) => ({ ...m, status: "error", error: err.message || "Analysis failed" }));
     }
   };
 
@@ -231,14 +317,11 @@ export default function App() {
     const isFirst = index === 0;
     if (isFirst && file) {
       const imageUrl = URL.createObjectURL(file);
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, imageUrl } : m)));
+      patchMeal(id, (m) => ({ ...m, imageUrl }));
     }
     try {
       const path = await savePhoto(isFirst ? id : `${id}-${index + 1}`, base64);
-      setMeals((prev) => prev.map((m) => {
-        if (m.id !== id) return m;
-        return isFirst ? { ...m, photoPath: path } : { ...m, extraPhotoPaths: [...(m.extraPhotoPaths || []), path] };
-      }));
+      patchMeal(id, (m) => (isFirst ? { ...m, photoPath: path } : { ...m, extraPhotoPaths: [...(m.extraPhotoPaths || []), path] }));
     } catch (e) {
       console.error("Photo save failed", e);
     }
@@ -250,14 +333,14 @@ export default function App() {
     const existing = mealId ? meals.find((m) => m.id === mealId) : null;
     const id = existing ? existing.id : uid();
     if (!existing) {
-      setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source: "photo", status: "loading", items: [] }, ...prev]);
+      addNewMeal(id, { source: "photo", status: "loading", items: [] });
     }
 
     let base64;
     try {
       base64 = await fileToBase64(file);
     } catch (err) {
-      if (!existing) setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "error", error: err.message || "Could not read photo" } : m)));
+      if (!existing) patchMeal(id, (m) => ({ ...m, status: "error", error: err.message || "Could not read photo" }));
       return;
     }
 
@@ -265,7 +348,7 @@ export default function App() {
     if (earlier.length >= MAX_ANGLES) return;
     const photos = [...earlier, base64];
     photoCache.current.set(id, photos);
-    setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: photos.length } : m)));
+    patchMeal(id, (m) => ({ ...m, angleCount: photos.length }));
     await storePhoto(id, base64, photos.length - 1, file);
     await analyseMeal(id, photos, existing ? existing.description : undefined, existing ? existing.fixedRaw : undefined);
   };
@@ -282,7 +365,7 @@ export default function App() {
     const source = describeMode === "voice" ? "voice" : "text";
     setDescribeMode(null);
     setShowLogSheet(false);
-    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source, description: text, status: "loading", items: [] }, ...prev]);
+    addNewMeal(id, { source, description: text, status: "loading", items: [] });
     const photos = [];
     for (const file of files.slice(0, MAX_ANGLES)) {
       try {
@@ -295,7 +378,7 @@ export default function App() {
     }
     if (photos.length > 0) {
       photoCache.current.set(id, photos);
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: photos.length } : m)));
+      patchMeal(id, (m) => ({ ...m, angleCount: photos.length }));
     }
     await analyseMeal(id, photos, text);
   };
@@ -336,7 +419,7 @@ export default function App() {
     const id = uid();
     setSheet(null);
     setShowLogSheet(false);
-    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source, fixedRaw, status: plateFile ? "loading" : "done", items: normalizeItems(fixedRaw) }, ...prev]);
+    addNewMeal(id, { source, fixedRaw, status: plateFile ? "loading" : "done", items: normalizeItems(fixedRaw) });
     if (!plateFile) {
       if (toastText) setToast({ text: toastText });
       return;
@@ -344,11 +427,11 @@ export default function App() {
     try {
       const base64 = await fileToBase64(plateFile);
       photoCache.current.set(id, [base64]);
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, angleCount: 1 } : m)));
+      patchMeal(id, (m) => ({ ...m, angleCount: 1 }));
       await storePhoto(id, base64, 0, plateFile);
       await analyseMeal(id, [base64], undefined, fixedRaw);
     } catch (e) {
-      setMeals((prev) => prev.map((m) => (m.id === id ? { ...m, status: "done", items: normalizeItems(fixedRaw) } : m)));
+      patchMeal(id, (m) => ({ ...m, status: "done", items: normalizeItems(fixedRaw) }));
     }
   };
 
@@ -487,6 +570,11 @@ export default function App() {
   const handleCheckIn = (patch) => {
     updateHealth(patch);
     if (patch.weight) updateWorkoutSettings({ weightKg: patch.weight }); // keeps workout estimates current
+    if (patch.weight && goals.auto && goals.profile) {
+      const profile = { ...goals.profile, weightKg: patch.weight };
+      const worked = workOutGoals(profile);
+      if (worked) handleSaveGoals({ ...worked, auto: true, profile }, true);
+    }
     setHealthSheet(null);
     setToast({ text: "Check-in saved" });
   };
@@ -503,12 +591,6 @@ export default function App() {
     updateHealthSettings({ activeFast: null });
   };
 
-  const weightChange = (() => {
-    if (!health.weight || !lastWeight) return null;
-    const d = Math.round((health.weight - lastWeight.kg) * 10) / 10;
-    const since = lastWeight.date.toLocaleDateString([], { weekday: "short" });
-    return d === 0 ? `same as ${since}` : `${d > 0 ? "+" : "−"}${Math.abs(d)} kg since ${since}`;
-  })();
 
   // ---- workouts ----
   const updateWorkouts = (fn) => {
@@ -594,12 +676,61 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workoutSettings.healthConnect, healthSettings.sleepSync, today, health.sleep]);
 
-  const handleAddRegular = (r) => {
+  const handleAddRegular = (r, slot) => {
     const id = uid();
-    setMeals((prev) => [{ id, time: nowTime(), loggedAt: Date.now(), source: "regular", status: "done", items: cloneItems(r.items) }, ...prev]);
+    addNewMeal(id, { source: "regular", status: "done", items: cloneItems(r.items) }, slot);
     setShowLogSheet(false);
     setShowAllRegulars(false);
     setToast({ text: `Added ${r.title} · ${r.calories} kcal`, undoId: id });
+  };
+
+  // "I skipped dinner": stops it being estimated.
+  const handleSkip = (slot) => {
+    addNewMeal(uid(), { status: "skipped", items: [] }, slot);
+    setToast({ text: `Marked ${slot} as skipped` });
+  };
+  const handleUnskip = (id) => setMeals((prev) => prev.filter((m) => m.id !== id));
+
+  // "Log dinner" from an estimate: the next meal you log is that meal.
+  const handleLogSlot = (slot) => {
+    if (viewDay) setPastSlot(slot);
+    else nextSlot.current = slot;
+    setPop(null);
+    setShowLogSheet(true);
+  };
+
+  // ---- a past day opened from the calendar ----
+  const readDay = async (day) => {
+    try {
+      const d = await storageGet(`day:${day}`);
+      return d && d.value ? JSON.parse(d.value) : [];
+    } catch (e) {
+      return [];
+    }
+  };
+  const openDay = async (day) => {
+    if (day === today) { closeDay(); setTab("today"); return; }
+    setLoaded(false);
+    const list = await readDay(day);
+    const have = new Set(list.filter((m) => m.status === "done" || m.status === "skipped").map((m) => (m.status === "skipped" ? m.slot : mealSlot(m))));
+    setPastSlot(["breakfast", "lunch", "dinner"].find((s) => !have.has(s)) || "lunch");
+    setViewDay(day);
+    setMeals(list);
+    setLoaded(true);
+  };
+  async function closeDay() {
+    if (!viewDayRef.current) return;
+    setLoaded(false);
+    const list = await readDay(today);
+    setViewDay(null);
+    setMeals(list);
+    setLoaded(true);
+    setHistoryVersion((n) => n + 1);
+  }
+  const goTab = (t) => {
+    if (viewDay) closeDay();
+    setPop(null);
+    setTab(t);
   };
 
   const handleUndoToast = () => {
@@ -644,7 +775,7 @@ export default function App() {
   };
 
   const handleDayChanged = (date, remainingMeals) => {
-    if (date === today) {
+    if (date === activeDay) {
       setMeals(remainingMeals);
       return;
     }
@@ -657,7 +788,7 @@ export default function App() {
   const handleDeleteDays = async (dateKeys) => {
     const next = await deleteDays(dateKeys, historySummary);
     setHistorySummary(next);
-    if (dateKeys.includes(today)) setMeals([]);
+    if (dateKeys.includes(activeDay)) setMeals([]);
   };
 
   const handleDeleteAllHistory = async () => {
@@ -727,9 +858,10 @@ export default function App() {
     );
   };
 
-  const handleSaveGoals = async (newGoals) => {
+  const handleSaveGoals = async (newGoals, quiet) => {
     setGoals(newGoals);
     setShowGoals(false);
+    if (!quiet) setToast({ text: `Goals saved · ${newGoals.calories} kcal a day` });
     try {
       await storageSet("goals", JSON.stringify(newGoals));
     } catch (e) {
@@ -744,14 +876,74 @@ export default function App() {
     setShowGoals(false);
   };
 
-  const pct = (val, goalVal) => Math.min(100, goalVal > 0 ? (val / goalVal) * 100 : 0);
+  // Android Back: closes whatever is open, then goes to Today, then to the
+  // welcome screen; only Back on the welcome screen leaves the app.
+  const backRef = useRef(() => {});
+  backRef.current = () => {
+    if (showWelcome) { CapApp.exitApp(); return; }
+    if (viewingPhotosOf) return setViewingPhotosOf(null);
+    if (describeMode) return setDescribeMode(null);
+    if (sheet) return setSheet(null);
+    if (showAllRegulars) return setShowAllRegulars(false);
+    if (showLogSheet) return setShowLogSheet(false);
+    if (healthSheet) return setHealthSheet(null);
+    if (showWorkoutSheet) return setShowWorkoutSheet(false);
+    if (showPrefs) return setShowPrefs(false);
+    if (showGoals) return setShowGoals(false);
+    if (pop) return setPop(null);
+    if (viewDay) return closeDay();
+    if (tab !== "today") return setTab("today");
+    setShowWelcome(true);
+  };
+  useEffect(() => {
+    let handle;
+    CapApp.addListener("backButton", () => backRef.current()).then((h) => { handle = h; }).catch(() => {});
+    return () => { if (handle) handle.remove(); };
+  }, []);
+
+  // The welcome screen also comes back after 15 minutes away.
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "hidden") { hiddenAt.current = Date.now(); return; }
+      setClock(Date.now());
+      if (hiddenAt.current && Date.now() - hiddenAt.current > 15 * 60000) { setShowWelcome(true); setPop(null); }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const activity = {
+    minutes: Math.round(workouts.reduce((a, w) => a + (Number(w.minutes) || 0), 0)),
+    burned: burnedTotal(workouts),
+    what: workouts.length ? String(workouts[0].name || "workout").toLowerCase() : "",
+  };
+  const homeUsual = (() => {
+    if (viewDay) return null;
+    if (dayEst.estimates.length) {
+      const slot = dayEst.estimates[0].slot;
+      return { slot, missing: true, options: regularsFor(slot).slice(0, 2) };
+    }
+    const slot = slotForHour(new Date(clock).getHours());
+    const has = meals.some((m) => (m.status === "done" || m.status === "skipped") && (m.status === "skipped" ? m.slot : mealSlot(m)) === slot);
+    return has ? null : { slot, missing: false, options: regularsFor(slot).slice(0, 2) };
+  })();
+  const renderMeal = (meal) => (
+    <MealCard meal={meal} maxAngles={MAX_ANGLES} onAddAngle={handleAddAngle} onOpenPhotos={(m) => setViewingPhotosOf(m.id)} onFlagAnswer={handleFlagAnswer} prefsInfo={{ allergies: prefs.allergies, vegDay: dietToday(prefs).vegDay }} onRetry={handleRetry} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
+  );
+  const dayMeals = (emptyText) => (
+    <DayMeals meals={meals} day={dayEst} renderMeal={renderMeal} regularsFor={regularsFor} onAddRegular={handleAddRegular} onLogSlot={handleLogSlot} onSkip={handleSkip} onUnskip={handleUnskip} emptyText={emptyText} />
+  );
+  const loggedCount = meals.filter((m) => m.status === "done").length;
 
   return (
-    <div style={{ minHeight: "100vh", background: BG, fontFamily: "'Archivo', sans-serif", display: "flex", justifyContent: "center", padding: "20px 12px 120px 12px" }}>
+    <div style={{ minHeight: "100vh", background: BG, fontFamily: "'Archivo', sans-serif", display: "flex", justifyContent: "center", padding: "20px 12px 48px 12px" }}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Fraunces:wght@600;700&family=Archivo:wght@400;500;700;800&display=swap');
         .spin { animation: spin 1s linear infinite; }
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes popIn { from { opacity: 0; transform: scale(0.86) translateY(24px); } to { opacity: 1; transform: none; } }
+        @keyframes flipIn { from { opacity: 0.2; transform: perspective(1000px) rotateY(-100deg) scale(0.9); } 60% { opacity: 1; } to { opacity: 1; transform: perspective(1000px) rotateY(0deg) scale(1); } }
         input[type="file"] { display: none; }
         input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
       `}</style>
@@ -770,16 +962,16 @@ export default function App() {
         </div>
 
         <div style={{ display: "flex", marginBottom: 16, border: `2px solid ${INK}` }}>
-          <button onClick={() => setTab("today")} style={{ flex: 1, padding: "10px 0", background: tab === "today" ? INK : PAPER, color: tab === "today" ? PAPER : INK, border: "none", fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
+          <button onClick={() => goTab("today")} style={{ flex: 1, padding: "10px 0", background: tab === "today" ? INK : PAPER, color: tab === "today" ? PAPER : INK, border: "none", fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
             <CalendarDays size={14} /> TODAY
           </button>
-          <button onClick={() => setTab("trends")} style={{ flex: 1, padding: "10px 0", background: tab === "trends" ? INK : PAPER, color: tab === "trends" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
+          <button onClick={() => goTab("trends")} style={{ flex: 1, padding: "10px 0", background: tab === "trends" ? INK : PAPER, color: tab === "trends" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
             <TrendingUp size={14} /> TRENDS
           </button>
-          <button onClick={() => setTab("calendar")} style={{ flex: 1, padding: "10px 0", background: tab === "calendar" ? INK : PAPER, color: tab === "calendar" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
+          <button onClick={() => goTab("calendar")} style={{ flex: 1, padding: "10px 0", background: tab === "calendar" ? INK : PAPER, color: tab === "calendar" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
             CALENDAR
           </button>
-          <button onClick={() => setTab("coach")} style={{ flex: 1, padding: "10px 0", background: tab === "coach" ? INK : PAPER, color: tab === "coach" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
+          <button onClick={() => goTab("coach")} style={{ flex: 1, padding: "10px 0", background: tab === "coach" ? INK : PAPER, color: tab === "coach" ? PAPER : INK, border: "none", borderLeft: `2px solid ${INK}`, fontWeight: 800, fontSize: 12, letterSpacing: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6, fontFamily: "'Archivo', sans-serif" }}>
             COACH
           </button>
         </div>
@@ -787,6 +979,7 @@ export default function App() {
         {tab === "today" ? (
           <>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+              <div style={{ fontFamily: "'Fraunces', serif", fontSize: 20, fontWeight: 700, color: INK }}>{greeting(new Date(clock))}</div>
               <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED }}>
                 {new Date().toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }).toUpperCase()}
               </div>
@@ -795,71 +988,36 @@ export default function App() {
             {!prefs.set && !prefs.dismissed && !nudgeLater && (
               <PrefsNudge onSetUp={() => setShowPrefs(true)} onDismiss={handleDismissNudge} onLater={() => setNudgeLater(true)} />
             )}
-            <RegularsStrip regulars={regulars} onAdd={handleAddRegular} onShowAll={() => setShowAllRegulars(true)} />
 
-            <div style={{ background: PAPER, border: `3px solid ${INK}`, padding: 16, marginBottom: 20 }}>
-              <Rule thick />
-              <div style={{ paddingTop: 10, display: "flex", justifyContent: "space-between", alignItems: "flex-end" }}>
-                <div>
-                  <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED }}>TOTAL TODAY</div>
-                  <div style={{ fontFamily: "'Fraunces', serif", fontSize: 48, fontWeight: 700, color: INK, lineHeight: 1 }}>{Math.round(dayTotals.calories)}</div>
-                  <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: 1, color: INK }}>KCAL OF {goals.calories}</div>
-                </div>
-                <div style={{ textAlign: "right", fontSize: 11, color: MUTED, fontWeight: 700 }}>
-                  {meals.filter((m) => m.status === "done").length} MEAL{meals.filter((m) => m.status === "done").length !== 1 ? "S" : ""} LOGGED
-                </div>
-              </div>
-              <div style={{ height: 10, background: "#E8E4D8", width: "100%", marginTop: 10 }}>
-                <div style={{ height: "100%", width: `${pct(dayTotals.calories, goals.calories)}%`, background: INK, transition: "width 0.4s ease" }} />
-              </div>
-
-              <div style={{ marginTop: 16 }}>
-                <Rule />
-                <div style={{ paddingTop: 12 }}>
-                  <MacroBar label="Protein" grams={dayTotals.protein} maxGrams={goals.protein} color={MACRO_COLORS.protein} />
-                  <MacroBar label="Carbs" grams={dayTotals.carbs} maxGrams={goals.carbs} color={MACRO_COLORS.carbs} />
-                  <MacroBar label="Fat" grams={dayTotals.fat} maxGrams={goals.fat} color={MACRO_COLORS.fat} />
-                  <MacroBar label="Fiber" grams={dayTotals.fiber} maxGrams={goals.fiber} color={MACRO_COLORS.fiber} />
-                </div>
-              </div>
-            </div>
-
-            <HealthCard
-              rec={health}
-              settings={healthSettings}
-              weightChange={weightChange}
-              onCheckIn={() => setHealthSheet("checkin")}
-              onSymptoms={() => setHealthSheet("symptoms")}
-              onWater={() => setHealthSheet("water")}
-              onFast={() => setHealthSheet("fast")}
-              onAddGlass={() => setWater(health.water + 1)}
+            <HomeCard
+              day={dayEst}
+              goals={goals}
+              score={score}
+              activity={activity}
+              health={health}
+              waterGoal={healthSettings.waterGoal}
+              fast={healthSettings.activeFast}
+              on={{
+                calories: () => setPop("meals"),
+                diet: () => setPop("diet"),
+                activity: () => setPop("activity"),
+                water: () => setHealthSheet("water"),
+                addGlass: () => { setWater(health.water + 1); setToast({ text: `${health.water + 1} of ${healthSettings.waterGoal} glasses` }); },
+                checkIn: () => setHealthSheet("checkin"),
+                symptoms: () => setHealthSheet("symptoms"),
+                fast: () => setHealthSheet("fast"),
+                photo: () => takePhoto(CameraSource.Camera),
+                say: () => setDescribeMode("voice"),
+                type: () => setDescribeMode("text"),
+                more: () => setShowLogSheet(true),
+              }}
             />
 
-            <ActivityCard
-              workouts={workouts}
-              hc={{ connected: workoutSettings.healthConnect, available: hcAvailable, lastSync: workoutSettings.lastSync }}
-              syncing={syncing}
-              syncError={syncError}
-              onAdd={() => setShowWorkoutSheet(true)}
-              onRemove={handleRemoveWorkout}
-              onConnect={handleConnectHealthConnect}
-              onSync={() => syncHealthConnect()}
-            />
+            {homeUsual && <UsualBox {...homeUsual} onAdd={handleAddRegular} onSkip={handleSkip} onLog={handleLogSlot} />}
+            <MissedNote missed={missed} />
 
-            <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 700, letterSpacing: 1, color: MUTED, marginBottom: 10 }}>MEALS</div>
-
-            {meals.length === 0 && (
-              <div style={{ border: "2px dashed #C9C4B4", padding: "30px 16px", textAlign: "center", color: "#A39E8F", fontSize: 13, fontFamily: "'Archivo', sans-serif" }}>
-                No meals logged yet. Tap + Log a meal below, or the camera or mic beside it.
-              </div>
-            )}
-
-            {meals.map((meal) => (
-              <MealCard key={meal.id} meal={meal} maxAngles={MAX_ANGLES} onAddAngle={handleAddAngle} onOpenPhotos={(m) => setViewingPhotosOf(m.id)} onFlagAnswer={handleFlagAnswer} prefsInfo={{ allergies: prefs.allergies, vegDay: dietToday(prefs).vegDay }} onRetry={handleRetry} onDelete={handleDelete} onUpdateItemGrams={handleUpdateItemGrams} onResetItem={handleResetItem} onRenameItem={handleRenameItem} onConfirmItem={handleConfirmItem} />
-            ))}
-
-            <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 10, color: "#A39E8F", marginTop: 20, textAlign: "center", lineHeight: 1.5 }}>
-              Estimates come from your photos or description — tap any weight above to correct it. Your data is saved on this device.
+            <div style={{ fontFamily: "'Archivo', sans-serif", fontSize: 10, color: "#A39E8F", marginTop: 12, textAlign: "center", lineHeight: 1.5 }}>
+              Tap any number for the details. Your data is saved on this phone.
             </div>
           </>
         ) : tab === "trends" ? (
@@ -876,15 +1034,41 @@ export default function App() {
               : <TrendsView historySummary={historySummary} goals={goals} onDayChanged={handleDayChanged} onDeleteDays={handleDeleteDays} />}
           </>
         ) : tab === "calendar" ? (
-          <CalendarView historySummary={historySummary} onDayChanged={handleDayChanged} />
+          viewDay ? (
+            <div>
+              <button onClick={closeDay} style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", gap: 4, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 1, color: INK, padding: "8px 0", marginBottom: 6 }}>
+                ‹ BACK TO CALENDAR
+              </button>
+              <div style={{ background: PAPER, border: `3px solid ${INK}`, padding: 14, marginBottom: 14, fontFamily: "'Archivo', sans-serif", color: INK }}>
+                <div style={{ fontFamily: "'Fraunces', serif", fontSize: 22, fontWeight: 700 }}>{new Date(`${viewDay}T00:00:00`).toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" })}</div>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 6, marginTop: 4 }}>
+                  <span style={{ fontFamily: "'Fraunces', serif", fontSize: 32, fontWeight: 700, lineHeight: 1 }}>{Math.round(dayEst.total.calories).toLocaleString("en-IN")}</span>
+                  {dayEst.isEstimated && <span style={{ fontFamily: "'Fraunces', serif", fontSize: 20, fontWeight: 700, color: "#C9971F" }}>*</span>}
+                  <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1 }}>KCAL · DIET {score ? score.label.toUpperCase() : "–"}</span>
+                </div>
+                <div style={{ height: 2, background: INK, margin: "12px 0" }} />
+                <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: 1, color: MUTED, marginBottom: 6 }}>ADD A MEAL TO THIS DAY · WHICH MEAL?</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6, marginBottom: 8 }}>
+                  {Object.keys(SLOT_TIME).map((sl) => (
+                    <button key={sl} onClick={() => setPastSlot(sl)} aria-pressed={pastSlot === sl} style={{ minHeight: 38, background: pastSlot === sl ? INK : PAPER, color: pastSlot === sl ? PAPER : INK, border: `2px solid ${INK}`, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, cursor: "pointer" }}>{sl[0].toUpperCase() + sl.slice(1)}</button>
+                  ))}
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6 }}>
+                  {[["PHOTO", () => takePhoto(CameraSource.Prompt)], ["SAY IT", () => setDescribeMode("voice")], ["TYPE IT", () => setDescribeMode("text")], ["MORE", () => setShowLogSheet(true)]].map(([label, fn], i) => (
+                    <button key={label} onClick={fn} style={{ minHeight: 48, background: i === 3 ? INK : PAPER, color: i === 3 ? PAPER : INK, border: `2px solid ${INK}`, fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 1, cursor: "pointer" }}>{label}</button>
+                  ))}
+                </div>
+              </div>
+              {dayMeals("Nothing logged on this day yet. Add a meal above.")}
+            </div>
+          ) : (
+            <CalendarView historySummary={historySummary} onOpenDay={openDay} />
+          )
         ) : (
           <CoachView meals={meals} workouts={workouts} health={healthForCoach(health, healthSettings)} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
         )}
       </div>
 
-      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && !showWorkoutSheet && !healthSheet && (
-        <LogDock onSnap={() => takePhoto(CameraSource.Camera)} onLog={() => setShowLogSheet(true)} onSpeak={() => setDescribeMode("voice")} />
-      )}
 
       {showLogSheet && (
         <LogSheet
@@ -899,7 +1083,7 @@ export default function App() {
           onBarcode={() => { setShowLogSheet(false); setSheet("barcode"); }}
           onLeftovers={() => { setShowLogSheet(false); setSheet("leftovers"); }}
           onFamily={() => { setShowLogSheet(false); setSheet("family"); }}
-          onClose={() => setShowLogSheet(false)}
+          onClose={() => { setShowLogSheet(false); nextSlot.current = null; }}
         />
       )}
 
@@ -922,7 +1106,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div role="status" style={{ position: "fixed", left: 12, right: 12, bottom: 104, zIndex: 70, display: "flex", justifyContent: "center" }}>
+        <div role="status" style={{ position: "fixed", left: 12, right: 12, bottom: 20, zIndex: 70, display: "flex", justifyContent: "center" }}>
           <div style={{ width: "100%", maxWidth: 420, background: INK, color: PAPER, padding: "10px 12px", display: "flex", alignItems: "center", gap: 10, fontFamily: "'Archivo', sans-serif", fontSize: 13 }}>
             <span style={{ flex: 1 }}>{toast.text}</span>
             {toast.undoId && (
@@ -953,7 +1137,39 @@ export default function App() {
 
       {showPrefs && <FoodPrefsSheet prefs={prefs} onSave={handleSavePrefs} onClose={() => setShowPrefs(false)} />}
 
-      {showGoals && <GoalsModal prefsSummary={prefsSummary(prefs)} onOpenPrefs={() => { setShowGoals(false); setShowPrefs(true); }} goals={goals} onSave={handleSaveGoals} onClose={() => setShowGoals(false)} onResetToday={handleResetToday} foodDictionary={foodDictionary} onRemoveFood={handleRemoveFood} onDeleteAll={handleDeleteAllHistory} />}
+      {pop === "diet" && (
+        <PopCard title="Your diet today" anim="flip" accent="#3F7D4E" onClose={() => setPop(null)}>
+          <DietDetail score={score} totals={dayEst.total} goals={goals} sources={sources} averages={averages} onSeeMeals={() => setPop("meals")} mealsLabel={`SEE TODAY'S MEALS (${loggedCount}${dayEst.estimates.length ? ` + ${dayEst.estimates.length} ESTIMATED` : ""})`} />
+        </PopCard>
+      )}
+      {pop === "meals" && (
+        <PopCard title="Today's meals" onClose={() => setPop(null)}>
+          {dayMeals("No meals logged yet today. Use Photo, Say it or Type it on the home card.")}
+        </PopCard>
+      )}
+      {pop === "activity" && (
+        <PopCard title="Activity" accent="#C9971F" onClose={() => setPop(null)}>
+          <ActivityCard
+            workouts={workouts}
+            hc={{ connected: workoutSettings.healthConnect, available: hcAvailable, lastSync: workoutSettings.lastSync }}
+            syncing={syncing}
+            syncError={syncError}
+            onAdd={() => setShowWorkoutSheet(true)}
+            onRemove={handleRemoveWorkout}
+            onConnect={handleConnectHealthConnect}
+            onSync={() => syncHealthConnect()}
+          />
+        </PopCard>
+      )}
+
+      {showWelcome && (
+        <Welcome
+          snap={{ total: dayEst.total.calories, isEstimated: dayEst.isEstimated && !viewDay, goal: goals.calories, dietLabel: score && score.label, activeMin: activity.minutes, water: health.water, waterGoal: healthSettings.waterGoal }}
+          onEnter={() => { setShowWelcome(false); setClock(Date.now()); }}
+        />
+      )}
+
+      {showGoals && <GoalsModal weightNow={health.weight || (lastWeight && lastWeight.kg) || workoutSettings.weightKg} prefsSummary={prefsSummary(prefs)} onOpenPrefs={() => { setShowGoals(false); setShowPrefs(true); }} goals={goals} onSave={handleSaveGoals} onClose={() => setShowGoals(false)} onResetToday={handleResetToday} foodDictionary={foodDictionary} onRemoveFood={handleRemoveFood} onDeleteAll={handleDeleteAllHistory} />}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, ResponsiveContainer, Tooltip } from "recharts";
 import { INK, PAPER, MUTED, MACRO_COLORS } from "../theme.js";
-import { loadHealthDays, MOODS, minutesText, isFever } from "../lib/health.js";
+import { loadHealthDays, MOODS, minutesText, isFever, whenText } from "../lib/health.js";
 
 const font = "'Archivo', sans-serif";
 const WATER = "#4A7FA7";
@@ -49,7 +49,8 @@ export function HealthWeekView({ refreshKey, waterGoal }) {
   const moods = days.filter((d) => d.mood != null);
   const symptomNames = [...new Set(days.flatMap((d) => d.symptoms.map((s) => s.name)))];
   const feverDays = days.filter((d) => isFever(d.temperature)).length;
-  const nothing = !weights.length && !sleeps.length && !waters.length && !moods.length && !symptomNames.length;
+  const noteDays = days.filter((d) => d.notes && d.notes.length).reverse(); // newest day first
+  const nothing = !weights.length && !sleeps.length && !waters.length && !moods.length && !symptomNames.length && !noteDays.length;
 
   if (nothing) {
     return (
@@ -123,12 +124,29 @@ export function HealthWeekView({ refreshKey, waterGoal }) {
               days={days}
               render={(d) => {
                 const s = d.symptoms.find((x) => x.name === name);
-                return <span title={s ? `${s.severity}, ${s.when}` : "none"} style={{ height: 22, background: s ? MACRO_COLORS.protein : "#E8E4D8", opacity: s ? (s.severity === "Mild" ? 0.55 : s.severity === "Moderate" ? 0.8 : 1) : 1 }} />;
+                return <span title={s ? `${s.severity}, ${whenText(s.when)}` : "none"} style={{ height: 22, background: s ? MACRO_COLORS.protein : "#E8E4D8", opacity: s ? (s.severity === "Mild" ? 0.55 : s.severity === "Moderate" ? 0.8 : 1) : 1 }} />;
               }}
             />
           </Card>
         );
       })}
+      {noteDays.length > 0 && (
+        <Card title="NOTES" sub={`${noteDays.reduce((n, d) => n + d.notes.length, 0)} this week`}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, fontFamily: font }}>
+            {noteDays.map((d) => (
+              <div key={d.day} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: 1, color: MUTED }}>{d.date.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }).toUpperCase()}</div>
+                {d.notes.map((n, i) => (
+                  <div key={i} style={{ fontSize: 13, lineHeight: 1.4 }}>
+                    {n.at && <span style={{ fontSize: 11, fontWeight: 700, color: MUTED }}>{new Date(n.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · </span>}
+                    {n.text}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
       {feverDays > 0 && (
         <div style={{ fontFamily: font, fontSize: 12, color: MACRO_COLORS.protein, fontWeight: 700, marginBottom: 12 }}>
           Fever on {feverDays} day{feverDays > 1 ? "s" : ""} this week.

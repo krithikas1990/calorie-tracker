@@ -2,17 +2,14 @@ import React, { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { INK, PAPER, MUTED } from "../theme.js";
 import { dateKey } from "../lib/meals.js";
-import { DayDetail } from "./DayDetail.jsx";
 
-export function CalendarView({ historySummary, onDayChanged }) {
-  const [selectedDate, setSelectedDate] = useState(null);
+// Tap any day up to today to see it, add meals to it or change them.
+export function CalendarView({ historySummary, onOpenDay }) {
   const [viewMonth, setViewMonth] = useState(() => {
     const d = new Date();
     return new Date(d.getFullYear(), d.getMonth(), 1);
   });
   const today = dateKey();
-
-  if (selectedDate) return <DayDetail date={selectedDate} onBack={() => setSelectedDate(null)} onDayChanged={onDayChanged} backLabel="BACK TO CALENDAR" />;
 
   const year = viewMonth.getFullYear();
   const month = viewMonth.getMonth();
@@ -53,8 +50,8 @@ export function CalendarView({ historySummary, onDayChanged }) {
             return (
               <button
                 key={key}
-                onClick={() => logged && setSelectedDate(key)}
-                disabled={!logged}
+                onClick={() => !isFuture && onOpenDay(key)}
+                disabled={isFuture}
                 style={{
                   aspectRatio: "1",
                   border: isToday ? `2px solid ${INK}` : "1px solid #E8E4D8",
@@ -62,7 +59,7 @@ export function CalendarView({ historySummary, onDayChanged }) {
                   color: logged ? PAPER : isFuture ? "#C9C4B4" : INK,
                   fontSize: 12,
                   fontWeight: 700,
-                  cursor: logged ? "pointer" : "default",
+                  cursor: isFuture ? "default" : "pointer",
                   fontFamily: "'Archivo', sans-serif",
                   display: "flex",
                   flexDirection: "column",
@@ -78,7 +75,7 @@ export function CalendarView({ historySummary, onDayChanged }) {
           })}
         </div>
         <div style={{ fontSize: 10, color: MUTED, marginTop: 10 }}>
-          {loggedCount} day{loggedCount !== 1 ? "s" : ""} logged this month · tap a dark day to see its meals
+          {loggedCount} day{loggedCount !== 1 ? "s" : ""} logged this month · tap any day to see, add or change its meals
         </div>
       </div>
     </div>
