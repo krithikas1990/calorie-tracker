@@ -26,8 +26,12 @@ import { LeftoversSheet } from "./components/LeftoversSheet.jsx";
 import { FoodPrefsSheet, PrefsNudge } from "./components/FoodPrefsSheet.jsx";
 import { WorkoutSheet } from "./components/WorkoutSheet.jsx";
 import { ActivityCard } from "./components/ActivityCard.jsx";
+import { HealthCard } from "./components/HealthCard.jsx";
+import { CheckInSheet, SymptomsSheet, WaterSheet, FastSheet } from "./components/HealthSheets.jsx";
+import { HealthWeekView } from "./components/HealthWeekView.jsx";
+import { emptyDay, loadHealthDay, saveHealthDay, loadHealthSettings, saveHealthSettings, lastWeightBefore, healthForCoach } from "./lib/health.js";
 import { loadWorkouts, saveWorkouts, loadWorkoutSettings, saveWorkoutSettings } from "./lib/workouts.js";
-import { healthConnectStatus, connectHealthConnect, readTodaysWorkouts, installHealthConnect } from "./lib/healthconnect.js";
+import { healthConnectStatus, connectHealthConnect, readTodaysWorkouts, installHealthConnect, connectSleep, readLastNight } from "./lib/healthconnect.js";
 
 const MAX_ANGLES = 3;
 
@@ -62,6 +66,12 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState(null);
   const [showWorkoutSheet, setShowWorkoutSheet] = useState(false);
+  const [health, setHealth] = useState(emptyDay);
+  const [healthSettings, setHealthSettings] = useState({ glassMl: 250, waterGoal: 8, tempUnit: "F", activeFast: null });
+  const [lastWeight, setLastWeight] = useState(null);
+  const [healthSheet, setHealthSheet] = useState(null); // "checkin" | "symptoms" | "water" | "fast" | null
+  const [trendsView, setTrendsView] = useState("food");
+  const [healthRefresh, setHealthRefresh] = useState(0);
   const photoCache = useRef(new Map()); // meal id -> base64 photos sent so far
   const analysisRun = useRef(new Map()); // meal id -> latest request number
 
@@ -142,6 +152,12 @@ export default function App() {
       if (ws.healthConnect) syncHealthConnect(ws);
     }).catch(() => {});
     healthConnectStatus().then((r) => setHcAvailable(r.available)).catch(() => setHcAvailable(false));
+    Promise.all([loadHealthDay(today), loadHealthSettings()]).then(([rec, hs]) => {
+      setHealth(rec);
+      setHealthSettings(hs);
+      if (hs.sleepSync) syncSleep(rec);
+    }).catch(() => {});
+    lastWeightBefore(today).then(setLastWeight).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, today]);
 
@@ -409,6 +425,91 @@ export default function App() {
     savePrefs(next).catch(() => {});
   };
 
+  // ---- health check-ins ----
+  const updateHealth = (patch) => {
+    setHealth((prev) => {
+      const next = { ...prev, ...patch };
+      saveHealthDay(today, next).catch(() => {});
+      return next;
+    });
+    setHealthRefresh((n) => n + 1);
+  };
+  // Water count plus the time of each glass added (shown in the Water sheet).
+  const setWater = (n) => {
+    const count = Math.max(0, n);
+    let times = [...(health.waterTimes || [])];
+    if (count > health.water) for (let k = health.water; k < count; k++) times.push(Date.now());
+    else times = times.slice(0, Math.max(0, times.length - (health.water - count)));
+    updateHealth({ water: count, waterTimes: times });
+  };
+  const updateHealthSettings = (patch) => {
+    setHealthSettings((prev) => {
+      const next = { ...prev, ...patch };
+      saveHealthSettings(next).catch(() => {});
+      return next;
+    });
+  };
+
+  // Sleep from Health Connect (Samsung Health, Fitbit, Google Fit, a watch).
+  // A sleep time you've edited by hand is kept; only synced ones are refreshed.
+  async function syncSleep(rec = health) {
+    if (rec.sleep && rec.sleep.source === "manual") return;
+    try {
+      const night = await readLastNight(new Date());
+      if (!night) return;
+      updateHealth({ sleep: { minutes: night.minutes, quality: rec.sleep ? rec.sleep.quality : null, source: night.app, start: night.start, end: night.end } });
+    } catch (e) {
+      console.log("Sleep sync failed", e);
+    }
+  }
+
+  const handleConnectSleep = async () => {
+    const status = await healthConnectStatus();
+    if (!status.available) {
+      if (window.confirm("Health Connect isn't set up on this phone. Open the Play Store to install it?")) installHealthConnect().catch(() => {});
+      return false;
+    }
+    try {
+      const ok = await connectSleep();
+      if (!ok) {
+        setToast({ text: "Sleep permission wasn't given. Try again and allow Sleep." });
+        return false;
+      }
+      updateHealthSettings({ sleepSync: true });
+      await syncSleep();
+      return true;
+    } catch (e) {
+      setToast({ text: `Couldn't connect sleep: ${e.message || "unknown error"}` });
+      return false;
+    }
+  };
+
+  const handleCheckIn = (patch) => {
+    updateHealth(patch);
+    if (patch.weight) updateWorkoutSettings({ weightKg: patch.weight }); // keeps workout estimates current
+    setHealthSheet(null);
+    setToast({ text: "Check-in saved" });
+  };
+  const handleSymptoms = (patch) => {
+    updateHealth(patch);
+    setHealthSheet(null);
+    setToast({ text: patch.symptoms.length || patch.temperature ? "Saved. Hope you feel better soon." : "Saved" });
+  };
+  const handleStartFast = (type) => updateHealthSettings({ activeFast: { type, startedAt: Date.now() } });
+  const handleEndFast = () => {
+    const f = healthSettings.activeFast;
+    if (!f) return;
+    updateHealth({ fasts: [...health.fasts, { ...f, endedAt: Date.now() }] });
+    updateHealthSettings({ activeFast: null });
+  };
+
+  const weightChange = (() => {
+    if (!health.weight || !lastWeight) return null;
+    const d = Math.round((health.weight - lastWeight.kg) * 10) / 10;
+    const since = lastWeight.date.toLocaleDateString([], { weekday: "short" });
+    return d === 0 ? `same as ${since}` : `${d > 0 ? "+" : "−"}${Math.abs(d)} kg since ${since}`;
+  })();
+
   // ---- workouts ----
   const updateWorkouts = (fn) => {
     setWorkouts((prev) => {
@@ -484,12 +585,14 @@ export default function App() {
   // Sync again when you come back to the app (after a run in Strava, say).
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === "visible" && workoutSettings.healthConnect) syncHealthConnect();
+      if (document.visibilityState !== "visible") return;
+      if (workoutSettings.healthConnect) syncHealthConnect();
+      if (healthSettings.sleepSync) syncSleep();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workoutSettings.healthConnect, today]);
+  }, [workoutSettings.healthConnect, healthSettings.sleepSync, today, health.sleep]);
 
   const handleAddRegular = (r) => {
     const id = uid();
@@ -721,6 +824,17 @@ export default function App() {
               </div>
             </div>
 
+            <HealthCard
+              rec={health}
+              settings={healthSettings}
+              weightChange={weightChange}
+              onCheckIn={() => setHealthSheet("checkin")}
+              onSymptoms={() => setHealthSheet("symptoms")}
+              onWater={() => setHealthSheet("water")}
+              onFast={() => setHealthSheet("fast")}
+              onAddGlass={() => setWater(health.water + 1)}
+            />
+
             <ActivityCard
               workouts={workouts}
               hc={{ connected: workoutSettings.healthConnect, available: hcAvailable, lastSync: workoutSettings.lastSync }}
@@ -749,15 +863,26 @@ export default function App() {
             </div>
           </>
         ) : tab === "trends" ? (
-          <TrendsView historySummary={historySummary} goals={goals} onDayChanged={handleDayChanged} onDeleteDays={handleDeleteDays} />
+          <>
+            <div style={{ display: "flex", border: `2px solid ${INK}`, marginBottom: 16 }}>
+              {[["food", "FOOD"], ["health", "HEALTH"]].map(([id, label]) => (
+                <button key={id} onClick={() => setTrendsView(id)} aria-pressed={trendsView === id} style={{ flex: 1, height: 38, background: trendsView === id ? INK : PAPER, color: trendsView === id ? PAPER : INK, border: "none", fontFamily: "'Archivo', sans-serif", fontSize: 11, fontWeight: 800, letterSpacing: 1, cursor: "pointer" }}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            {trendsView === "health"
+              ? <HealthWeekView refreshKey={healthRefresh} waterGoal={healthSettings.waterGoal} />
+              : <TrendsView historySummary={historySummary} goals={goals} onDayChanged={handleDayChanged} onDeleteDays={handleDeleteDays} />}
+          </>
         ) : tab === "calendar" ? (
           <CalendarView historySummary={historySummary} onDayChanged={handleDayChanged} />
         ) : (
-          <CoachView meals={meals} workouts={workouts} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
+          <CoachView meals={meals} workouts={workouts} health={healthForCoach(health, healthSettings)} historySummary={historySummary} goals={goals} prefs={prefsForCoach(prefs)} savedMessages={coachMessages} onMessagesChange={setCoachMessages} />
         )}
       </div>
 
-      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && !showWorkoutSheet && (
+      {tab === "today" && !showLogSheet && !describeMode && !showAllRegulars && !viewingPhotosOf && !sheet && !showPrefs && !showWorkoutSheet && !healthSheet && (
         <LogDock onSnap={() => takePhoto(CameraSource.Camera)} onLog={() => setShowLogSheet(true)} onSpeak={() => setDescribeMode("voice")} />
       )}
 
@@ -807,6 +932,21 @@ export default function App() {
             )}
           </div>
         </div>
+      )}
+
+      {healthSheet === "checkin" && <CheckInSheet rec={health} lastWeight={lastWeight} sleepSync={healthSettings.sleepSync} onConnectSleep={handleConnectSleep} onSave={handleCheckIn} onSymptoms={() => setHealthSheet("symptoms")} onClose={() => setHealthSheet(null)} />}
+      {healthSheet === "symptoms" && <SymptomsSheet rec={health} tempUnit={healthSettings.tempUnit} onSave={handleSymptoms} onUnit={(u) => updateHealthSettings({ tempUnit: u })} onClose={() => setHealthSheet(null)} />}
+      {healthSheet === "water" && <WaterSheet rec={health} settings={healthSettings} onWater={setWater} onSettings={updateHealthSettings} onClose={() => setHealthSheet(null)} />}
+      {healthSheet === "fast" && (
+        <FastSheet
+          rec={health}
+          settings={healthSettings}
+          specialDays={prefs.specialDays}
+          onStartFast={handleStartFast}
+          onEndFast={handleEndFast}
+          onEditStart={(ms) => updateHealthSettings({ activeFast: { ...healthSettings.activeFast, startedAt: ms } })}
+          onClose={() => setHealthSheet(null)}
+        />
       )}
 
       {showWorkoutSheet && <WorkoutSheet weightKg={workoutSettings.weightKg} onSave={handleAddWorkout} onClose={() => setShowWorkoutSheet(false)} />}

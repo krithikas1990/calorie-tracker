@@ -1,4 +1,4 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Health } from "capacitor-health";
 import { workoutName, appName } from "./workouts.js";
 
@@ -61,4 +61,42 @@ export async function readTodaysWorkouts(dayStart = new Date()) {
       startedAt: Number.isFinite(startMs) ? startMs : null,
     };
   });
+}
+
+// ---- sleep ----
+// The workouts add-on can't read sleep, so the app has its own small Android
+// plugin for it (android/app/src/main/java/.../HealthSleepPlugin.kt).
+const HealthSleep = registerPlugin("HealthSleep");
+
+export async function sleepPermissionGranted() {
+  if (!Capacitor.isNativePlatform()) return false;
+  const r = await HealthSleep.checkSleepPermission();
+  return Boolean(r && r.granted);
+}
+
+export async function connectSleep() {
+  const r = await HealthSleep.requestSleepPermission();
+  return Boolean(r && r.granted);
+}
+
+// Last night's sleep: sessions between 6 pm yesterday and 2 pm today.
+// Returns { minutes, start, end, app } or null when nothing was recorded.
+export async function readLastNight(now = new Date()) {
+  const from = new Date(now);
+  from.setDate(from.getDate() - 1);
+  from.setHours(18, 0, 0, 0);
+  const to = new Date(now);
+  to.setHours(14, 0, 0, 0);
+  const r = await HealthSleep.readSleep({ startDate: from.toISOString(), endDate: to.toISOString() });
+  const sessions = (r && Array.isArray(r.sessions) ? r.sessions : [])
+    .map((s) => ({ ...s, startMs: Date.parse(s.startDate), endMs: Date.parse(s.endDate) }))
+    .filter((s) => Number.isFinite(s.startMs) && s.endMs > s.startMs);
+  if (!sessions.length) return null;
+  const minutes = sessions.reduce((a, s) => a + Math.round((s.endMs - s.startMs) / 60000) - (Number(s.awakeMinutes) || 0), 0);
+  return {
+    minutes: Math.max(0, minutes),
+    start: Math.min(...sessions.map((s) => s.startMs)),
+    end: Math.max(...sessions.map((s) => s.endMs)),
+    app: appName(sessions[0].source),
+  };
 }

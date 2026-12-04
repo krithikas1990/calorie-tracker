@@ -14,7 +14,10 @@ You will be given:
 2. A summary of their last 14 days of logged totals (calories, protein, carbs, fat, fiber)
 3. Today's individual meals in detail
 4. Today's workouts, if any (calories burned are shown separately and do not change the calorie goal)
-5. Their question
+5. Today's health check-in, if any: water, sleep, weight, mood, symptoms, temperature, fasting
+6. Their question
+
+You are not a doctor and must never diagnose. If symptoms or a fever come up, you may note what they logged and what moved together with food, and suggest seeing a doctor when something sounds persistent or serious (for example a fever over 2 to 3 days, or strong pain).
 
 Answer using ONLY the data provided — do not invent numbers or assume days/meals that aren't in the data. If the data doesn't cover what they're asking (e.g. they ask about a day with no log), say so honestly in the headline rather than guessing.
 
@@ -106,6 +109,8 @@ Last 14 days summary: ${JSON.stringify(context.last14Days)}
 Today's meals: ${JSON.stringify(context.todayMeals)}
 
 Today's workouts: ${JSON.stringify(context.todayWorkouts || [])}
+
+Today's health check-in: ${JSON.stringify(context.todayHealth || {})}
 ${context.prefs ? `\nFood preferences: ${JSON.stringify(context.prefs).slice(0, 2000)}\n` : ""}
 Question: ${question}`;
 
